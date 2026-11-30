@@ -31,6 +31,7 @@ static class Addr {
     public const int P1ReadInstr = 0xD2FAB;   // 44 0F B6 05 disp32 : movzx r8d, byte ptr [PadTemp]
     public const int P2ReadInstr = 0xD1C52;
     public const int P2LoadInstr = 0xD1C40;   // 88 05 disp32 : mov [PadTemp], al  (2P's pad byte)
+    public const int TestByte = 0x1AADF18;    // unused padding: 1P input during the self test
     public const int JunkByte = 0x1AADF10;    // unused padding: sink for a store we want to discard
     public const int P1PrevReadInstr = 0xD2FB3; // 0F B6 0D disp32 : movzx ecx, [P1Prev]
     public const int P1Prev = 0x19F0D4C;      // 1P pad byte of the previous frame
@@ -138,7 +139,7 @@ static class InputSource {
         for (int s = 0; s < instr.Length; s++) {
             int t = ReadTarget(s);
             // accept the pristine target, or one of ours left behind by an earlier run of this tool
-            if (t != original[s] && t != Addr.PadTemp && t != Addr.OverrideByte && t != Addr.ZeroByte && t != Addr.JunkByte && t != Addr.P1Capture) return false;
+            if (t != original[s] && t != Addr.TestByte && t != Addr.PadTemp && t != Addr.OverrideByte && t != Addr.ZeroByte && t != Addr.JunkByte && t != Addr.P1Capture) return false;
             current[s] = t;
         }
         Supported = true;
@@ -182,8 +183,16 @@ static class State {
     public static volatile bool RandomSlot; // playback picks a random non-empty slot
     public static volatile int MaxDelay;    // playback starts after a random 0..MaxDelay frames
     public static volatile int DelayLeft;
-    public static volatile int Reversal;    // bit0: play when 2P leaves hitstun, bit1: when 2P leaves blockstun
-    public static readonly string[] ReversalNames = { "OFF", "AFTER HIT/WAKEUP", "AFTER GUARD", "AFTER HIT/WAKEUP+GUARD" };
+    // Reversal: what 2P does when it becomes free again.
+    public static volatile int WakeAction;   // after being hit / on wake-up: 0 off, 1 preset move, 2 slot playback
+    public static volatile int GuardAction;  // 0 off, 1 preset move after blockstun, 2 slot after blockstun, 3..5 guard cancel during blockstun
+    public static volatile int MoveMotion = 3, MoveButton;   // preset move: index into Moves.Motions / Moves.Buttons (default 623+A)
+    public static volatile int RevDelay;     // extra frames on top of the fastest timing
+    public static volatile string RevInfo = "";
+    public static volatile bool Test; public static int TestMode = 1, TestRuns = 5; public static bool TestChain;
+    public static bool OpenMenuAtStart;   // --menu   // self test: 1 = sweep (knockdown), 2 = standing C
+    public static readonly string[] WakeNames = { "OFF", "MOVE", "SLOT" };
+    public static readonly string[] GuardNames = { "OFF", "MOVE (after guard)", "SLOT (after guard)", "GUARD CANCEL C+D", "GUARD CANCEL A+B", "GUARD CANCEL 4+A+B" };
     static readonly Random rng = new Random();
 
     // Input history (run-length: input byte, frames held), newest last. [0] = 1P, [1] = 2P.
@@ -284,46 +293,165 @@ static class InputWorker {
         }
     }
 
-    // 2P's stun state byte: 0 = free, 1 = guarding (from guard pose until blockstun ends), 2 = hitstun
-    // (it stays 0 through a knockdown, which is why hits use the hits-taken counter instead).
-    // BlockFlag is 1 only once an attack has actually been blocked, which tells a real block
-    // apart from a guard pose against a whiffed attack.
-    static int prevStun, prevHits; static bool blocked;
-    static void DetectReversal() {
-        int stun = Mem.U8(Addr.P2 + Addr.StunState);
-        int hits = Mem.U8(Addr.P2 + Addr.HitsTaken);
-        if (stun == 1 && Mem.U8(Addr.P2 + Addr.BlockFlag) == 1) blocked = true;
-        // The hits-taken counter drops to 0 when a hit sequence is over: at the end of hitstun, and for
-        // a knockdown on the last frame of getting up, so this also gives wake-up reversals.
-        bool hitOver = prevHits != 0 && hits == 0;
-        bool guardOver = prevStun == 1 && stun == 0 && blocked;
-        if ((hitOver || guardOver) && !State.Recording && !State.Playing) {
-            int mode = State.Reversal;
-            if ((hitOver && (mode & 1) != 0) || (guardOver && (mode & 2) != 0)) State.StartPlayback();
+    // ---- reversal ---------------------------------------------------------------
+    // Measured on the real game: a move starts 2 frames after its button is first read, and a
+    // button read 2 frames before 2P becomes free ("T") makes the move start exactly on T.
+    // So the fastest reversal needs the button on frame T-2 and the motion before that, which
+    // means T has to be known in advance. The routine id at the start of the player struct
+    // changes as 2P goes through stun / knockdown / get-up; for each routine we learn how many
+    // frames pass from entering it until 2P is free. Once a routine has given the same number
+    // twice it is trusted and used to predict T.
+    const int ButtonLead = 2;
+    static long absFrame;                       // frames counted since the tool attached
+    static readonly byte[] p2Buf = new byte[0x200];
+    static readonly Dictionary<uint, int[]> learned = new Dictionary<uint, int[]>();   // routine -> { frames until free, times seen equal }
+    static readonly List<long[]> entered = new List<long[]>();                           // this episode: { routine, frame entered }
+    static bool busy, sawHit, sawBlock, predicted; static uint lastRoutine; static long busySince;
+
+    static byte[] script;                       // scripted input, one byte per frame
+    static long scriptStart;                    // frame on which script[0] is read by the game
+    static long scriptEnd = -1000;              // frame after the last scripted input (for "was it handled?")
+    static long pendingPlay = -1;               // frame on which slot playback should start, or -1
+
+    static bool ScriptRunning { get { return script != null && absFrame + 1 >= scriptStart; } }
+
+    // what to do when this episode ends: 0 nothing, 1 preset move, 2 slot playback
+    static int EndAction() {
+        if (sawHit) { int a = State.WakeAction; return a == 1 || a == 2 ? a : 0; }
+        if (sawBlock) { int a = State.GuardAction; return a == 1 || a == 2 ? a : 0; }
+        return 0;
+    }
+    // buttonFrame = frame on which the button (or the first recorded input) should be read
+    static void Schedule(int action, long buttonFrame, byte facing) {
+        if (ScriptRunning || State.Playing) return;
+        if (action == 1) {
+            int bi; byte[] seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi);
+            long start = buttonFrame - bi;
+            if (start <= absFrame) start = absFrame + 1;   // too late for the whole motion: start right away
+            script = seq; scriptStart = start; pendingPlay = -1;
+        } else if (action == 2) {
+            pendingPlay = Math.Max(buttonFrame, absFrame + 1); script = null;
         }
-        if (stun != 1) blocked = false;
-        prevStun = stun; prevHits = hits;
+    }
+    static void Track(byte facing) {
+        uint routine = BitConverter.ToUInt32(p2Buf, 0);
+        bool hitNow = p2Buf[Addr.HitsTaken] > 0, guardNow = p2Buf[Addr.StunState] == 1;
+        if (!busy) {
+            if (!hitNow && !guardNow) return;
+            busy = true; busySince = absFrame; sawHit = false; sawBlock = false; predicted = false; lastRoutine = 0; entered.Clear();
+        }
+        sawHit |= hitNow;
+        if (absFrame - busySince > 900) { busy = false; return; }   // safety net: never stay "busy" forever
+        if (guardNow && p2Buf[Addr.BlockFlag] == 1 && !sawBlock) {
+            sawBlock = true;
+            // guard cancel: has to be pressed during blockstun, so it goes out as soon as the block is seen
+            int g = State.GuardAction;
+            if (g >= 3 && !State.Recording && !State.Playing) {
+                byte back = facing == 1 ? (byte)0x04 : (byte)0x08;
+                byte b = g == 3 ? (byte)0xC0 : g == 4 ? (byte)0x30 : (byte)(0x30 | back);
+                script = new byte[] { b, b, b }; scriptStart = absFrame + 1 + State.RevDelay; pendingPlay = -1;
+            }
+        }
+        // the status byte keeps bit 7 set on the last frame(s) of blockstun and of getting up
+        bool free = !hitNow && !guardNow && (p2Buf[Addr.Status] & 0x80) == 0;
+        if (!free) {
+            if (routine != lastRoutine) {
+                lastRoutine = routine; entered.Add(new long[] { routine, absFrame });
+                int[] known; int action = EndAction();
+                if (action != 0 && !State.Recording && learned.TryGetValue(routine, out known) && known[1] >= 2) {
+                    Schedule(action, absFrame + known[0] - ButtonLead + State.RevDelay, facing);
+                    predicted = true;
+                }
+            }
+            return;
+        }
+        // free on this frame: learn the timings, and act now if nothing was scheduled in time
+        foreach (long[] e in entered) {
+            uint r = (uint)e[0]; int frames = (int)(absFrame - e[1]); int[] known;
+            if (learned.TryGetValue(r, out known) && known[0] == frames) known[1]++;
+            else learned[r] = new int[] { frames, 1 };
+        }
+        busy = false;
+        int act = EndAction();
+        if (act != 0 && !State.Recording) {
+            bool handled = script != null || pendingPlay >= 0 || State.Playing || scriptEnd >= absFrame - 3;
+            if (handled && predicted) State.RevInfo = "REV on time";
+            else { Schedule(act, absFrame + 1 + State.RevDelay, facing); State.RevInfo = "REV late (learning timing)"; }
+        }
+    }
+
+    // ---- self test (started with --test) ------------------------------------------
+    // Drives 1P by itself (walk in, then a sweep or a standing C), so the reversal settings can be
+    // checked without anyone at the controls. Writes one line per frame to selftest.log.
+    const uint IdleRoutine = 0x103965;
+    static int testPhase, testCount, testRuns; static long testLastMs; static readonly Stopwatch testClock = Stopwatch.StartNew();
+    static readonly List<string> testLog = new List<string>();
+    static void TestStep() {
+        Mem.Read(Addr.P1, p1Buf, 0x200);
+        int x1 = BitConverter.ToInt16(p1Buf, Addr.PosX + 2), x2 = BitConverter.ToInt16(p2Buf, Addr.PosX + 2);
+        uint r1 = BitConverter.ToUInt32(p1Buf, 0), r2 = BitConverter.ToUInt32(p2Buf, 0);
+        byte fwd = p1Buf[Addr.Facing] == 1 ? (byte)0x08 : (byte)0x04; byte o = 0;
+        switch (testPhase) {
+            case 0: if (r1 == IdleRoutine && (r2 == IdleRoutine || r2 == 0x10399F) && !busy) { if (++testCount >= 40) { testPhase = 1; testCount = 0; } } else testCount = 0; break;
+            case 1: if (Math.Abs(x1 - x2) <= 0x24) { testPhase = 2; testCount = 0; } else o = fwd; break;
+            case 2: if (++testCount >= 20) { testPhase = 3; testCount = 0; testLog.Add("--- run " + (testRuns + 1)); } break;
+            case 3:
+                if (State.TestMode == 1) { o = testCount < 6 ? (byte)0x02 : testCount < 9 ? (byte)0x82 : (byte)0x02; if (++testCount >= 15) { testPhase = 4; testCount = 0; } }
+                else { o = 0x40; if (++testCount >= 3) { testPhase = 4; testCount = 0; } }
+                break;
+            case 4:
+                if (++testCount >= 240) {
+                    testPhase = 0; testCount = 0;
+                    if (++testRuns >= State.TestRuns) {
+                        if (State.TestChain) {   // second half: crouch guard + guard cancel C+D against a standing C
+                            State.TestChain = false; State.TestMode = 2; testRuns = 0;
+                            State.WakeAction = 0; State.GuardAction = 3; State.Stance = 3; State.StockMax = true;
+                            testLog.Add("=== guard cancel part ===");
+                        } else { FlushTestLog(); State.Test = false; State.RevInfo = "SELF TEST DONE"; }
+                    }
+                }
+                break;
+        }
+        Mem.W8(Addr.TestByte, o);
+        long nowMs = testClock.ElapsedMilliseconds; long dt = nowMs - testLastMs; testLastMs = nowMs;
+        if (testPhase >= 3 && testCount < 150)
+            testLog.Add(string.Format("dt={11} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10}",
+                absFrame, r2, p2Buf[Addr.HitsTaken], p2Buf[Addr.StunState], p2Buf[Addr.Status], Mem.U8(Addr.P2Input), BitConverter.ToUInt16(p2Buf, Addr.PosY),
+                p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt));
+    }
+    public static void FlushTestLog() {
+        try { File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.log"), testLog.ToArray()); } catch { }
     }
 
     static int guardFrames;
     static void Loop() {
-        ushort lastFrame = 0;
+        ushort lastFrame = 0; bool first = true;
         while (State.Running) {
             if (!Mem.Alive) { Thread.Sleep(50); continue; }
             if (!State.InFight) {   // menus, intros, win poses: hand the pads back
                 State.Playing = false; State.Recording = false;
+                script = null; pendingPlay = -1; busy = false; first = true;
                 InputSource.Restore(); Thread.Sleep(20); continue;
             }
             ushort frame = Mem.U16(Addr.FrameCounter);
-            bool newFrame = frame != lastFrame;
+            bool newFrame = first || frame != lastFrame;
             byte facing = 0;
             if (newFrame) {
-                lastFrame = frame;
-                facing = Mem.U8(Addr.P2 + Addr.Facing);
+                absFrame += first ? 1 : (ushort)(frame - lastFrame);
+                lastFrame = frame; first = false;
+                Mem.Read(Addr.P2, p2Buf, 0x200);
+                facing = p2Buf[Addr.Facing];
                 SampleHistory();
-                DetectReversal();
+                Track(facing);
+                if (State.Test) TestStep();
+                if (script != null && absFrame + 1 - scriptStart >= script.Length) { scriptEnd = scriptStart + script.Length; script = null; }
+                if (pendingPlay >= 0 && absFrame + 1 >= pendingPlay) {
+                    pendingPlay = -1;
+                    if (!State.Recording && !State.Playing) { State.StartPlayback(); State.DelayLeft = 0; }
+                }
             }
             bool rec = State.Recording, play = State.Playing; int stance = State.Stance;
+            bool scripted = script != null || pendingPlay >= 0;
 
             // who drives what
             if (rec) {   // 1P pad moves 2P, 1P stands still
@@ -331,8 +459,8 @@ static class InputWorker {
                 InputSource.Set(InputSource.P1PrevRead, Addr.PadTemp);   // "previous" := the fresh 1P pad byte -> copied to P1Capture
                 InputSource.Set(InputSource.P1Read, Addr.ZeroByte);      // "new" := nothing pressed
                 InputSource.Set(InputSource.P2Read, Addr.P1Capture);     // 2P consumes 1P's pad byte
-            } else if (play || stance != 0) {
-                InputSource.Set(InputSource.P1Read, Addr.PadTemp);
+            } else if (play || stance != 0 || scripted || State.Test) {
+                InputSource.Set(InputSource.P1Read, State.Test ? Addr.TestByte : Addr.PadTemp);
                 InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev);
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(InputSource.P2Read, Addr.OverrideByte);
@@ -347,6 +475,8 @@ static class InputWorker {
                             State.SlotFacing[State.Slot].Add(facing);
                         } else State.Recording = false;
                     }
+                } else if (ScriptRunning) {
+                    Mem.W8(Addr.OverrideByte, script[absFrame + 1 - scriptStart]);
                 } else if (play) {
                     byte v = 0;
                     if (State.DelayLeft > 0) State.DelayLeft--;   // random start delay: stay neutral
@@ -373,10 +503,50 @@ static class InputWorker {
                         else if (guardFrames > 0) guardFrames--;
                     } else guardFrames = 0;
                     Mem.W8(Addr.OverrideByte, StanceInput(stance, facing, guardFrames > 0));
-                }
+                } else Mem.W8(Addr.OverrideByte, 0);   // nothing to feed: neutral (never leave the last scripted input behind)
             }
-            if (rec || play) Thread.SpinWait(2000); else Thread.Sleep(1);   // tight polling only while frame accuracy matters
+            // tight polling while frame accuracy matters, otherwise sleep
+            bool armed = State.WakeAction != 0 || State.GuardAction != 0 || State.Test;
+            if (rec || play || scripted || busy || armed) Thread.SpinWait(2000); else Thread.Sleep(1);
         }
+    }
+}
+
+// Preset moves: a motion in numpad notation (6 = towards the opponent) plus buttons.
+static class Moves {
+    public static readonly string[] Motions = { "(button only)", "6", "4", "623", "421", "236", "214", "41236", "63214", "236236", "214214", "2363214", "2141236" };
+    public static readonly string[] Buttons = { "A", "B", "C", "D", "A+B", "C+D", "A+B+C" };
+    static readonly byte[] buttonBits = { 0x10, 0x20, 0x40, 0x80, 0x30, 0xC0, 0x70 };
+
+    static byte Dir(char d, byte facing) {
+        byte fwd = facing == 1 ? (byte)0x08 : (byte)0x04, back = facing == 1 ? (byte)0x04 : (byte)0x08;
+        switch (d) {
+            case '6': return fwd;
+            case '4': return back;
+            case '2': return 0x02;
+            case '8': return 0x01;
+            case '3': return (byte)(0x02 | fwd);
+            case '1': return (byte)(0x02 | back);
+            case '9': return (byte)(0x01 | fwd);
+            case '7': return (byte)(0x01 | back);
+            default: return 0;
+        }
+    }
+    // Three frames per direction: the game only counts a direction held on two consecutive reads, and
+    // the third frame is slack in case one write reaches the game a frame late. The last direction is
+    // held two frames on its own and then three frames together with the button.
+    // buttonIndex = index of the first frame that carries the button.
+    public static byte[] Build(int motion, int button, byte facing, out int buttonIndex) {
+        string m = motion <= 0 || motion >= Motions.Length ? "" : Motions[motion];
+        byte btn = buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button];
+        List<byte> seq = new List<byte>(); byte lastDir = 0;
+        for (int i = 0; i < m.Length; i++) {
+            lastDir = Dir(m[i], facing);
+            seq.Add(lastDir); seq.Add(lastDir); if (i < m.Length - 1) seq.Add(lastDir);
+        }
+        buttonIndex = seq.Count;
+        for (int i = 0; i < 3; i++) seq.Add((byte)(lastDir | btn));
+        return seq.ToArray();
     }
 }
 
@@ -408,6 +578,7 @@ class Overlay : Form {
         StartPosition = FormStartPosition.Manual; BackColor = Key; TransparencyKey = Key;
         DoubleBuffered = true;
         timer.Interval = 16; timer.Tick += delegate { Tick(); }; timer.Start();
+        menuOpen = State.OpenMenuAtStart;
         if (!InputSource.Supported) Say("INPUT HOOK UNAVAILABLE (unknown game build): dummy/rec disabled");
     }
     protected override CreateParams CreateParams {
@@ -446,6 +617,10 @@ class Overlay : Form {
 
     void Tick() {
         if (!Mem.Alive) { State.Running = false; Close(); return; }
+        // A file named quit.flag next to the exe asks the tool to exit cleanly (same as F12). Scripts should
+        // use this instead of killing the process: a kill in the middle of a code patch would leave the game suspended.
+        string quitFlag = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "quit.flag");
+        if (File.Exists(quitFlag)) { try { File.Delete(quitFlag); } catch { } State.Running = false; Close(); return; }
         IntPtr hwnd = Mem.Game.MainWindowHandle;
         RECT rc; POINT pt = new POINT();
         if (hwnd == IntPtr.Zero || !GetClientRect(hwnd, out rc)) return;
@@ -480,6 +655,8 @@ class Overlay : Form {
         // read every key each tick so edge detection stays correct whichever modifier is held
         bool f1 = Pressed(Keys.F1), f2 = Pressed(Keys.F2), f3 = Pressed(Keys.F3), f4 = Pressed(Keys.F4);
         bool f5 = Pressed(Keys.F5), f6 = Pressed(Keys.F6), f7 = Pressed(Keys.F7), f12 = Pressed(Keys.F12), f9 = Pressed(Keys.F9);
+        bool kUp = Pressed(Keys.Up), kDown = Pressed(Keys.Down), kLeft = Pressed(Keys.Left), kRight = Pressed(Keys.Right);
+        if (menuOpen && !ctrl) MenuKeys(kUp, kDown, kLeft, kRight);
         bool keyS = Pressed(Keys.S), keyL = Pressed(Keys.L), keyP = Pressed(Keys.P), f8 = Pressed(Keys.F8);
         bool[] digit = new bool[State.SlotCount];
         for (int i = 0; i < State.SlotCount; i++) digit[i] = Pressed(Keys.D1 + i);
@@ -518,7 +695,7 @@ class Overlay : Form {
                 if (State.InFight && pos != null) { RestorePositions(pos); Say(State.SavedPos != null ? "POSITION: SAVED" : "POSITION: ROUND START"); }
             }
             if (f12) { State.Running = false; Close(); return; }
-            if (f9) { State.Reversal = (State.Reversal + 1) % State.ReversalNames.Length; Say("REVERSAL " + State.ReversalNames[State.Reversal]); }
+            if (f9) { menuOpen = !menuOpen; }
         } else {   // Ctrl: slots and files
             for (int i = 0; i < State.SlotCount; i++) {
                 if (!digit[i] || State.Recording) continue;
@@ -542,6 +719,66 @@ class Overlay : Form {
             if (Pressed(Keys.D0)) { try { File.Delete(cfgPath); } catch { } LoadLayout(cw, ch); Say("LAYOUT RESET"); }
             else if (changed) { SaveLayout(cw, ch); messageFrames = 0; }
         }
+    }
+
+    // ---- menu ---------------------------------------------------------------------
+    // F9 opens it; Up/Down pick a row, Left/Right change the value.
+    class MenuItem {
+        public string Name; public Func<string> Value; public Action<int> Change;
+        public MenuItem(string name, Func<string> value, Action<int> change) { Name = name; Value = value; Change = change; }
+    }
+    bool menuOpen; int menuRow; List<MenuItem> menu;
+    static int Wrap(int v, int delta, int count) { return ((v + delta) % count + count) % count; }
+    static string OnOff(bool b) { return b ? "ON" : "OFF"; }
+
+    void BuildMenu() {
+        int[] delays = { 0, 15, 30, 60 };
+        menu = new List<MenuItem> {
+            new MenuItem("-- REVERSAL --", null, null),
+            new MenuItem("After hit / wake-up", delegate { return State.WakeNames[State.WakeAction]; }, delegate(int d) { State.WakeAction = Wrap(State.WakeAction, d, State.WakeNames.Length); }),
+            new MenuItem("After guard", delegate { return State.GuardNames[State.GuardAction]; }, delegate(int d) { State.GuardAction = Wrap(State.GuardAction, d, State.GuardNames.Length); }),
+            new MenuItem("Move: command", delegate { return Moves.Motions[State.MoveMotion]; }, delegate(int d) { State.MoveMotion = Wrap(State.MoveMotion, d, Moves.Motions.Length); }),
+            new MenuItem("Move: button", delegate { return Moves.Buttons[State.MoveButton]; }, delegate(int d) { State.MoveButton = Wrap(State.MoveButton, d, Moves.Buttons.Length); }),
+            new MenuItem("Delay (frames)", delegate { return State.RevDelay == 0 ? "0 (fastest)" : "+" + State.RevDelay; }, delegate(int d) { State.RevDelay = Math.Max(0, Math.Min(60, State.RevDelay + d)); }),
+            new MenuItem("-- DUMMY / PLAYBACK --", null, null),
+            new MenuItem("Dummy", delegate { return State.StanceNames[State.Stance]; }, delegate(int d) { State.Stance = Wrap(State.Stance, d, State.StanceNames.Length); }),
+            new MenuItem("Slot", delegate { return (State.Slot + 1) + " (" + State.SlotInput[State.Slot].Count + "f)"; }, delegate(int d) { if (!State.Recording) State.Slot = Wrap(State.Slot, d, State.SlotCount); }),
+            new MenuItem("Random slot", delegate { return OnOff(State.RandomSlot); }, delegate(int d) { State.RandomSlot = !State.RandomSlot; }),
+            new MenuItem("Loop", delegate { return OnOff(State.Loop); }, delegate(int d) { State.Loop = !State.Loop; }),
+            new MenuItem("Random start delay", delegate { return State.MaxDelay == 0 ? "OFF" : "0-" + State.MaxDelay + "f"; }, delegate(int d) { State.MaxDelay = delays[Wrap(Math.Max(0, Array.IndexOf(delays, State.MaxDelay)), d, delays.Length)]; }),
+            new MenuItem("-- GAME --", null, null),
+            new MenuItem("HP refill", delegate { return OnOff(State.RefillHealth); }, delegate(int d) { State.RefillHealth = !State.RefillHealth; }),
+            new MenuItem("Power stock max", delegate { return OnOff(State.StockMax); }, delegate(int d) { State.StockMax = !State.StockMax; }),
+            new MenuItem("Infinite time", delegate { return OnOff(State.FreezeTimer); }, delegate(int d) { State.FreezeTimer = !State.FreezeTimer; }),
+            new MenuItem("-- DISPLAY --", null, null),
+            new MenuItem("Hitboxes", delegate { return OnOff(State.ShowBoxes); }, delegate(int d) { State.ShowBoxes = !State.ShowBoxes; }),
+            new MenuItem("Input history", delegate { return OnOff(State.ShowHistory); }, delegate(int d) { State.ShowHistory = !State.ShowHistory; }),
+        };
+        menuRow = 1;
+    }
+    void MenuKeys(bool up, bool down, bool left, bool right) {
+        if (menu == null) BuildMenu();
+        int step = down ? 1 : up ? -1 : 0;
+        if (step != 0) { do { menuRow = Wrap(menuRow, step, menu.Count); } while (menu[menuRow].Change == null); }   // skip headings
+        if (left) menu[menuRow].Change(-1);
+        if (right) menu[menuRow].Change(1);
+    }
+    void DrawMenu(Graphics g) {
+        if (menu == null) BuildMenu();
+        const int rowH = 17, w = 440; int hgt = menu.Count * rowH + 46;
+        float x = (Width - w) / 2f, y = Math.Max(4, (Height - hgt) / 2f);
+        using (SolidBrush back = new SolidBrush(Color.FromArgb(16, 20, 32))) g.FillRectangle(back, x, y, w, hgt);
+        using (Pen border = new Pen(Color.Silver, 1f)) g.DrawRectangle(border, x, y, w, hgt);
+        g.DrawString("TRAINING MENU", font, Brushes.White, x + 10, y + 6);
+        for (int i = 0; i < menu.Count; i++) {
+            float ry = y + 28 + i * rowH; MenuItem it = menu[i];
+            if (it.Change == null) { g.DrawString(it.Name, font, Brushes.Gray, x + 10, ry); continue; }
+            bool sel = i == menuRow;
+            if (sel) using (SolidBrush hi = new SolidBrush(Color.FromArgb(40, 70, 130))) g.FillRectangle(hi, x + 4, ry - 1, w - 8, rowH);
+            g.DrawString(it.Name, font, sel ? Brushes.White : Brushes.Silver, x + 22, ry);
+            g.DrawString((sel ? "< " : "  ") + it.Value() + (sel ? " >" : ""), font, sel ? Brushes.Yellow : Brushes.Silver, x + 200, ry);
+        }
+        g.DrawString("Up/Down: select   Left/Right: change   F9: close", font, Brushes.Gray, x + 10, y + hgt - 18);
     }
 
     // drop the silent lead-in and tail of a recording
@@ -626,9 +863,12 @@ class Overlay : Form {
     }
     void DrawHistory(Graphics g) {
         float top = offY + 60 * scaleY;
-        lock (State.HistLock) {
+        // copy under the lock and draw afterwards: the input thread must never wait for a repaint
+        List<int[]>[] copy = new List<int[]>[2];
+        lock (State.HistLock) { for (int p = 0; p < 2; p++) { copy[p] = new List<int[]>(); foreach (int[] e in State.History[p]) copy[p].Add(new int[] { e[0], e[1] }); } }
+        {
             for (int p = 0; p < 2; p++) {
-                List<int[]> h = State.History[p];
+                List<int[]> h = copy[p];
                 float x = p == 0 ? offX + 4 * scaleX : offX + 320 * scaleX - 96;
                 for (int i = h.Count - 1, row = 0; i >= 0; i--, row++) {
                     float y = top + row * 16;
@@ -722,11 +962,13 @@ class Overlay : Form {
                     : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
                     : "DUMMY " + State.StanceNames[State.Stance];
         string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.StockMax ? " PWR" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
-                    + (State.Reversal != 0 ? " REV:" + State.ReversalNames[State.Reversal] : "");
-        string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 reversal F12 quit";
+                    + (State.WakeAction != 0 ? " WAKE:" + State.WakeNames[State.WakeAction] : "") + (State.GuardAction != 0 ? " GUARD:" + (State.GuardAction >= 3 ? "GC" : State.GuardNames[State.GuardAction].Substring(0, 4)) : "");
+        string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit";
         if (State.InFight && State.ShowHistory) DrawHistory(g);
         Label(g, line, 6, Height - 22, State.Recording ? Brushes.Red : Brushes.Lime);
         if (messageFrames > 0) Label(g, message, 6, Height - 42, Brushes.Yellow);
+        else if ((State.WakeAction != 0 || State.GuardAction != 0) && State.RevInfo != "") Label(g, State.RevInfo, 6, Height - 42, Brushes.Silver);
+        if (menuOpen) DrawMenu(g);
         if (Held(Keys.ControlKey)) {
             using (Pen pen = new Pen(Color.Orange, 1f)) g.DrawRectangle(pen, offX, offY, 320 * scaleX - 1, 224 * scaleY - 1);
             Label(g, string.Format("layout x={0:0} y={1:0} sx={2:0.000} sy={3:0.000}  Ctrl+arrows move, PgUp/PgDn size, Home/End width, 0 reset", offX, offY, scaleX, scaleY), 6, Height - 62, Brushes.Orange);
@@ -741,10 +983,27 @@ class Overlay : Form {
             return;
         }
         InputSource.Init();
+        // optional presets, mainly for the self test:  --wake N --guard N --motion N --button N --delay N --stance N --stock --test MODE RUNS
+        string[] argv = Environment.GetCommandLineArgs();
+        for (int i = 1; i < argv.Length; i++) {
+            Func<int> next = delegate { int v; return i + 1 < argv.Length && int.TryParse(argv[i + 1], out v) ? v : 0; };
+            switch (argv[i]) {
+                case "--wake": State.WakeAction = next(); i++; break;
+                case "--guard": State.GuardAction = next(); i++; break;
+                case "--motion": State.MoveMotion = next(); i++; break;
+                case "--button": State.MoveButton = next(); i++; break;
+                case "--delay": State.RevDelay = next(); i++; break;
+                case "--stance": State.Stance = next(); i++; break;
+                case "--stock": State.StockMax = true; break;
+                case "--menu": State.OpenMenuAtStart = true; break;
+                case "--test": State.TestMode = next(); i++; if (State.TestMode == 3) { State.TestMode = 1; State.TestChain = true; } State.TestRuns = Math.Max(1, next()); i++; State.Test = true; break;
+            }
+        }
         Thread worker = new Thread(InputWorker.Run); worker.IsBackground = true; worker.Priority = ThreadPriority.AboveNormal; worker.Start();
         Application.EnableVisualStyles();
         Application.Run(new Overlay());
         State.Running = false; worker.Join(1000);
+        if (State.Test) InputWorker.FlushTestLog();
         InputSource.Restore(); Mem.Detach();
     }
 }
