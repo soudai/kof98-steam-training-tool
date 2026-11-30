@@ -1,0 +1,29 @@
+name: Build
+
+# Compiles the tool on every pull request and on main, so a change that does not build is caught before merging.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: pwsh
+        run: |
+          ./build.ps1
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path Kof98Trainer.exe)) { throw "build failed" }
+          Get-Item Kof98Trainer.exe | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kof98Trainer
+          path: Kof98Trainer.exe
+          if-no-files-found: error
