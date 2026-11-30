@@ -35,6 +35,7 @@ static class Addr {
     public const int JunkByte = 0x1AADF10;    // unused padding: sink for a store we want to discard
     public const int P1PrevReadInstr = 0xD2FB3; // 0F B6 0D disp32 : movzx ecx, [P1Prev]
     public const int P1Prev = 0x19F0D4C;      // 1P pad byte of the previous frame
+    public const int P2PadSource = 0x779934;  // scratch global holding 2P's freshly polled pad byte (the P2 routine loads it into PadTemp)
     public const int P1Capture = 0x19F3F2A;   // the P1 routine copies its "previous" byte here every frame
     public const int OverrideByte = 0x1AADF00; // unused zero padding at the end of .data: our injected input
     public const int ZeroByte = 0x1AADF08;     // stays 0: "no input"
@@ -140,7 +141,7 @@ static class InputSource {
         for (int s = 0; s < instr.Length; s++) {
             int t = ReadTarget(s);
             // accept the pristine target, or one of ours left behind by an earlier run of this tool
-            if (t != original[s] && t != Addr.TestByte && t != Addr.PadTemp && t != Addr.OverrideByte && t != Addr.ZeroByte && t != Addr.JunkByte && t != Addr.P1Capture) return false;
+            if (t != original[s] && t != Addr.P2PadSource && t != Addr.TestByte && t != Addr.PadTemp && t != Addr.OverrideByte && t != Addr.ZeroByte && t != Addr.JunkByte && t != Addr.P1Capture) return false;
             current[s] = t;
         }
         Supported = true;
@@ -167,6 +168,7 @@ static class State {
     public static volatile bool RefillHealth = true;
     public static volatile bool FreezeTimer = true;
     public static volatile bool StockMax;          // keep both players' power stocks full
+    public static volatile int DummySide = 1;      // which player is the dummy: 0 = 1P, 1 = 2P (the other one is you)
     public static volatile int Stance;             // 0 none, 1 crouch, 2 stand guard, 3 crouch guard, 4 jump
     public static volatile bool Recording;
     public static volatile bool Playing;
@@ -268,7 +270,7 @@ static class InputWorker {
     static readonly byte[] p1Buf = new byte[0x200];
     static readonly byte[] poolBuf = new byte[Addr.ObjCount * Addr.ObjSize];
     static bool OpponentThreat() {
-        if (Mem.Read(Addr.P1, p1Buf, 0x200) && Threatens(p1Buf, 0)) return true;
+        if (Mem.Read(PlayerAddr, p1Buf, 0x200) && Threatens(p1Buf, 0)) return true;
         if (!Mem.Read(Addr.ObjPool, poolBuf, poolBuf.Length)) return false;
         for (int i = 0; i < Addr.ObjCount; i++) {
             int o = i * Addr.ObjSize;
@@ -360,8 +362,9 @@ static class InputWorker {
     static bool IsKnockdown(uint r) {
         return r == GetUpRoutine || (r >= 0x100610 && r <= GetUpLast && !(r >= 0x100680 && r <= 0x100690)) || (r >= 0x1015C0 && r <= 0x1015DF);
     }
-    // falling from a hit (not a throw sequence, which cannot be broken anyway)
-    static bool Falling { get { return busy && sawHit && down && lastRoutine < 0x101000 && lastRoutine != GetUpLast; } }
+    // Falling from a hit (not a throw sequence, which cannot be broken anyway). Once the fall breaker itself
+    // has started the tapping must stop: a reversal roll needs a fresh A+B press right after it.
+    static bool Falling { get { return busy && sawHit && down && lastRoutine < 0x101000 && lastRoutine != GetUpLast && lastRoutine != FallBreakRoutine; } }
 
     static byte[] script;                       // scripted input, one byte per frame
     static long scriptStart;                    // frame on which script[0] is read by the game
@@ -388,8 +391,9 @@ static class InputWorker {
             // before T starts on T (or one frame later); 10 or more frames early and nothing comes out at all.
             // So the fastest reversal aims the button at T - BufferLead and holds it until after T, which leaves
             // a few frames of slack on both sides. A requested delay cannot use the buffer: it needs the exact frame.
-            // Rolls (A+B) are not buffered by the game: held early they never come out, so they use the exact frame too.
-            bool buffered = predictedT && State.RevDelay == 0 && State.CurLead < 0 && !Moves.FixesButton(State.MoveMotion);
+            // Only command moves get the long buffer. Rolls (A+B) held early never come out, and a plain button
+            // held 6 frames early does not come out either, so those use the exact frame too.
+            bool buffered = predictedT && State.RevDelay == 0 && State.CurLead < 0 && Moves.IsCommandMove(State.MoveMotion);
             long buttonFrame = !predictedT ? freeFrame + State.RevDelay
                              : buffered ? freeFrame - BufferLead : freeFrame - ButtonLead + State.RevDelay;
             int hold = buffered ? BufferLead + 5 : 3, gap = 0;
@@ -491,7 +495,7 @@ static class InputWorker {
     static int testPhase, testCount, testRuns; static long testLastMs; static readonly Stopwatch testClock = Stopwatch.StartNew();
     static readonly List<string> testLog = new List<string>();
     static void TestStep() {
-        Mem.Read(Addr.P1, p1Buf, 0x200);
+        Mem.Read(PlayerAddr, p1Buf, 0x200);
         int x1 = BitConverter.ToInt16(p1Buf, Addr.PosX + 2), x2 = BitConverter.ToInt16(p2Buf, Addr.PosX + 2);
         uint r1 = BitConverter.ToUInt32(p1Buf, 0), r2 = BitConverter.ToUInt32(p2Buf, 0);
         byte fwd = p1Buf[Addr.Facing] == 1 ? (byte)0x08 : (byte)0x04; byte o = 0;
@@ -536,16 +540,26 @@ static class InputWorker {
         long nowMs = testClock.ElapsedMilliseconds; long dt = nowMs - testLastMs; testLastMs = nowMs;
         if (testPhase >= 3 && testCount < 260)
             testLog.Add(string.Format("dt={11} ch={15:x2} x1={12:x} x2={13:x} p1rt={14:x6} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10}",
-                absFrame, r2, p2Buf[Addr.HitsTaken], p2Buf[Addr.StunState], p2Buf[Addr.Status], Mem.U8(Addr.P2Input), BitConverter.ToUInt16(p2Buf, Addr.PosY),
+                absFrame, r2, p2Buf[Addr.HitsTaken], p2Buf[Addr.StunState], p2Buf[Addr.Status], Mem.U8(DummyInput), BitConverter.ToUInt16(p2Buf, Addr.PosY),
                 p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt, x1, x2, r1, p2Buf[Addr.CharId]));
     }
     public static void FlushTestLog() {
         try { File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.log"), testLog.ToArray()); } catch { }
     }
 
+    // The dummy is 2P by default, but either side can be it. "Dummy" = the character the tool drives,
+    // "player" = the one you play. (The buffers and the self-test log keep their p1/p2 names: p2Buf is
+    // always the dummy and p1Buf always the player.)
+    static int DummyAddr { get { return State.DummySide == 1 ? Addr.P2 : Addr.P1; } }
+    static int PlayerAddr { get { return State.DummySide == 1 ? Addr.P1 : Addr.P2; } }
+    static int DummyInput { get { return State.DummySide == 1 ? Addr.P2Input : Addr.P1Input; } }
+    static int PlayerInput { get { return State.DummySide == 1 ? Addr.P1Input : Addr.P2Input; } }
+    // the raw pad byte the dummy's routine consumed this frame (each routine keeps it as "previous")
+    static int DummyRaw { get { return State.DummySide == 1 ? Addr.P2Raw : Addr.P1Prev; } }
+
     static int guardFrames; static byte facingNow;
     static void Loop() {
-        ushort lastFrame = 0; bool first = true;
+        ushort lastFrame = 0; bool first = true; int side = State.DummySide;
         while (State.Running) {
             if (!Mem.Alive) { Thread.Sleep(50); continue; }
             if (!State.InFight) {   // menus, intros, win poses: hand the pads back
@@ -559,7 +573,7 @@ static class InputWorker {
             if (newFrame) {
                 absFrame += first ? 1 : (ushort)(frame - lastFrame);
                 lastFrame = frame; first = false;
-                Mem.Read(Addr.P2, p2Buf, 0x200);
+                Mem.Read(DummyAddr, p2Buf, 0x200);
                 facing = facingNow = p2Buf[Addr.Facing];
                 SampleHistory();
                 Track(facing);
@@ -569,6 +583,12 @@ static class InputWorker {
                     pendingPlay = -1;
                     if (!State.Recording && !State.Playing) { State.StartPlayback(); State.DelayLeft = 0; }
                 }
+            }
+            if (State.DummySide != side) {   // the dummy changed sides: forget everything in flight
+                side = State.DummySide;
+                State.Playing = false; State.Recording = false;
+                script = null; pendingPlay = -1; busy = false; guardFrames = 0;
+                Mem.W8(Addr.OverrideByte, 0); InputSource.Restore();
             }
             bool rec = State.Recording, play = State.Playing; int stance = State.Stance;
             // Charge moves. Holding "back" all the time would make 2P guard everything, so:
@@ -587,16 +607,25 @@ static class InputWorker {
             bool scripted = script != null || pendingPlay >= 0 || hold != 0 || ukemi;
 
             // who drives what
-            if (rec) {   // 1P pad moves 2P, 1P stands still
+            bool dummy2P = State.DummySide == 1;
+            int dummyRead = dummy2P ? InputSource.P2Read : InputSource.P1Read, playerRead = dummy2P ? InputSource.P1Read : InputSource.P2Read;
+            if (rec && dummy2P) {   // 1P pad moves 2P, 1P stands still
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(InputSource.P1PrevRead, Addr.PadTemp);   // "previous" := the fresh 1P pad byte -> copied to P1Capture
                 InputSource.Set(InputSource.P1Read, Addr.ZeroByte);      // "new" := nothing pressed
                 InputSource.Set(InputSource.P2Read, Addr.P1Capture);     // 2P consumes 1P's pad byte
-            } else if (play || stance != 0 || scripted || State.Test) {
-                InputSource.Set(InputSource.P1Read, State.Test ? Addr.TestByte : Addr.PadTemp);
+            } else if (rec) {       // 2P pad moves 1P, 2P stands still
+                // 2P's pad byte is already waiting in P2PadSource when the P1 routine runs (the P2 routine,
+                // which runs right after it, picks it up from there), so 1P can simply read it from there.
                 InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev);
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
-                InputSource.Set(InputSource.P2Read, Addr.OverrideByte);
+                InputSource.Set(InputSource.P1Read, Addr.P2PadSource);
+                InputSource.Set(InputSource.P2Read, Addr.ZeroByte);
+            } else if (play || stance != 0 || scripted || State.Test) {
+                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev);
+                InputSource.Set(InputSource.P2Load, Addr.PadTemp);
+                InputSource.Set(playerRead, State.Test ? Addr.TestByte : Addr.PadTemp);
+                InputSource.Set(dummyRead, Addr.OverrideByte);
             } else InputSource.Restore();
 
             if (newFrame) {
@@ -604,7 +633,7 @@ static class InputWorker {
                     lock (State.RecLock) {
                         List<byte> input = State.SlotInput[State.Slot];
                         if (input.Count < 60 * 60) {   // cap at 60 seconds
-                            input.Add(Mem.U8(Addr.P2Raw));   // the raw byte, so replaying it reproduces the same presses
+                            input.Add(Mem.U8(DummyRaw));   // the raw byte, so replaying it reproduces the same presses
                             State.SlotFacing[State.Slot].Add(facing);
                         } else State.Recording = false;
                     }
@@ -634,7 +663,7 @@ static class InputWorker {
                     // starts) as well as to visible attack/guard boxes, and keep holding for about a second
                     // afterwards. Holding steadily avoids back-neutral-back, which the game reads as a backstep.
                     if (stance == 2 || stance == 3) {
-                        if ((Mem.U8(Addr.P1Input) & 0xF0) != 0 || OpponentThreat()) guardFrames = 60;
+                        if ((Mem.U8(PlayerInput) & 0xF0) != 0 || OpponentThreat()) guardFrames = 60;
                         else if (guardFrames > 0) guardFrames--;
                     } else guardFrames = 0;
                     Mem.W8(Addr.OverrideByte, (byte)(StanceInput(stance, facing, guardFrames > 0) | hold));
@@ -696,6 +725,8 @@ static class Moves {
     static readonly byte[] buttonBits = { 0x10, 0x20, 0x40, 0x80, 0x30, 0xC0, 0x70 };
     static Entry Get(int motion) { return entries[motion < 0 || motion >= entries.Length ? 0 : motion]; }
     public static bool FixesButton(int motion) { return Get(motion).Fixed != 0; }
+    // a special / super with a real motion or a charge (as opposed to a button, a direction plus a button, or a roll)
+    public static bool IsCommandMove(int motion) { Entry e = Get(motion); return e.Fixed == 0 && (e.Motion.Length >= 2 || e.Hold != (char)0); }
 
     // Charge moves: the direction to charge, '4' (back) or '2' (down); '\0' for everything else.
     public static char HoldDir(int motion) { return Get(motion).Hold; }
@@ -880,7 +911,7 @@ class Overlay : Form {
                 if (!State.Recording) {
                     State.Playing = false;
                     lock (State.RecLock) { State.SlotInput[State.Slot].Clear(); State.SlotFacing[State.Slot].Clear(); }
-                    State.Recording = true; Say("REC SLOT " + (State.Slot + 1) + ": your 1P pad now controls 2P");
+                    State.Recording = true; Say("REC SLOT " + (State.Slot + 1) + (State.DummySide == 1 ? ": your 1P pad now controls 2P" : ": your 2P pad now controls 1P"));
                 } else { State.Recording = false; TrimRecording(); Say("REC STOP " + State.SlotInput[State.Slot].Count + "f"); }
             }
             if (f6 && InputSource.Supported) {
@@ -944,6 +975,7 @@ class Overlay : Form {
             new MenuItem("Delay (frames)", delegate { return State.RevDelay == 0 ? "0 (fastest)" : "+" + State.RevDelay; }, delegate(int d) { State.RevDelay = Math.Max(0, Math.Min(60, State.RevDelay + d)); }),
             new MenuItem("Fall breaker (A+B)", delegate { return OnOff(State.Ukemi); }, delegate(int d) { State.Ukemi = !State.Ukemi; }),
             new MenuItem("-- DUMMY / PLAYBACK --", null, null),
+            new MenuItem("Dummy side", delegate { return State.DummySide == 1 ? "2P (you play 1P)" : "1P (you play 2P)"; }, delegate(int d) { State.DummySide = 1 - State.DummySide; }),
             new MenuItem("Dummy", delegate { return State.StanceNames[State.Stance]; }, delegate(int d) { State.Stance = Wrap(State.Stance, d, State.StanceNames.Length); }),
             new MenuItem("Slot", delegate { return (State.Slot + 1) + " (" + State.SlotInput[State.Slot].Count + "f)"; }, delegate(int d) { if (!State.Recording) State.Slot = Wrap(State.Slot, d, State.SlotCount); }),
             new MenuItem("Random slot", delegate { return OnOff(State.RandomSlot); }, delegate(int d) { State.RandomSlot = !State.RandomSlot; }),
@@ -1167,7 +1199,7 @@ class Overlay : Form {
         }
         string mode = State.Recording ? "REC S" + (State.Slot + 1) + " " + State.SlotInput[State.Slot].Count + "f"
                     : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
-                    : "DUMMY " + State.StanceNames[State.Stance];
+                    : "DUMMY(" + (State.DummySide == 1 ? "2P" : "1P") + ") " + State.StanceNames[State.Stance];
         string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.StockMax ? " PWR" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
                     + (State.HitAction != 0 ? " HIT:" + State.ActionNames[State.HitAction] : "") + (State.DownAction != 0 ? " DOWN:" + State.ActionNames[State.DownAction] : "") + (State.Ukemi ? " UKEMI" : "") + (State.GuardAction != 0 ? " GUARD:" + (State.GuardAction >= 3 ? "GC" : State.GuardNames[State.GuardAction].Substring(0, 4)) : "");
         string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit";
@@ -1234,6 +1266,7 @@ class Overlay : Form {
                 case "--button": State.MoveButton = next(); i++; break;
                 case "--delay": State.RevDelay = next(); i++; break;
                 case "--stance": State.Stance = next(); i++; break;
+                case "--side": State.DummySide = next() == 1 ? 0 : 1; i++; break;   // --side 1 = the dummy is 1P, --side 2 = 2P
                 case "--stock": State.StockMax = true; break;
                 case "--menu": State.OpenMenuAtStart = true; break;
                 case "--test": State.TestMode = next(); i++; if (State.TestMode == 3) { State.TestMode = 1; State.TestChain = true; } State.TestRuns = Math.Max(1, next()); i++; State.Test = true; break;
