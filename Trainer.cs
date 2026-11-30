@@ -748,7 +748,18 @@ class Overlay : Form {
     readonly byte[] p1 = new byte[0x200], p2 = new byte[0x200];
     readonly Dictionary<int, bool> keyDown = new Dictionary<int, bool>();
     readonly int[] idleFrames = new int[2];
-    readonly Font font = new Font("Consolas", 11f, FontStyle.Bold);
+    // Text is sized in pixels from the height of the game window, and every row height and offset is derived
+    // from that size. (A size in points grows with the display scaling while fixed pixel offsets do not, which
+    // made the rows overlap on scaled displays and in small windows.)
+    Font font = new Font("Consolas", 15f, FontStyle.Bold, GraphicsUnit.Pixel);
+    float lh = 19f, chw = 8.3f;   // line height and approximate character width of the current font
+    void FitFont(int clientHeight) {
+        float px = Math.Max(10f, Math.Min(22f, clientHeight / 42f));
+        if (Math.Abs(px - font.Size) < 0.25f) return;
+        font.Dispose();
+        font = new Font("Consolas", px, FontStyle.Bold, GraphicsUnit.Pixel);
+        lh = (float)Math.Ceiling(px * 1.25f); chw = px * 0.55f;
+    }
     readonly string cfgPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "overlay.cfg");
 
     // where the 320x224 game picture sits inside the game window's client area
@@ -810,7 +821,7 @@ class Overlay : Form {
         ClientToScreen(hwnd, ref pt);
         int cw = rc.R - rc.L, ch = rc.B - rc.T;
         if (cw <= 0 || ch <= 0) return;
-        if (!layoutLoaded || cw != lastCw || ch != lastCh) { LoadLayout(cw, ch); lastCw = cw; lastCh = ch; }
+        if (!layoutLoaded || cw != lastCw || ch != lastCh) { LoadLayout(cw, ch); FitFont(ch); lastCw = cw; lastCh = ch; }
         Bounds = new Rectangle(pt.X, pt.Y, cw, ch);
 
         bool ok = Mem.Read(Addr.P1, p1, 0x200) && Mem.Read(Addr.P2, p2, 0x200) && Mem.Read(Addr.ObjPool, pool, pool.Length);
@@ -954,20 +965,23 @@ class Overlay : Form {
     }
     void DrawMenu(Graphics g) {
         if (menu == null) BuildMenu();
-        const int rowH = 17, w = 440; int hgt = menu.Count * rowH + 46;
+        // sized from the font; rows are squeezed if the window is too low to hold them all
+        float w = Math.Min(Width - 8, chw * 58), head = lh * 1.5f, foot = lh * 1.4f;
+        float rowH = Math.Min(lh, (Height - 8 - head - foot) / menu.Count);
+        float hgt = menu.Count * rowH + head + foot;
         float x = (Width - w) / 2f, y = Math.Max(4, (Height - hgt) / 2f);
         using (SolidBrush back = new SolidBrush(Color.FromArgb(16, 20, 32))) g.FillRectangle(back, x, y, w, hgt);
         using (Pen border = new Pen(Color.Silver, 1f)) g.DrawRectangle(border, x, y, w, hgt);
-        g.DrawString("TRAINING MENU", font, Brushes.White, x + 10, y + 6);
+        g.DrawString("TRAINING MENU", font, Brushes.White, x + chw, y + lh * 0.2f);
         for (int i = 0; i < menu.Count; i++) {
-            float ry = y + 28 + i * rowH; MenuItem it = menu[i];
-            if (it.Change == null) { g.DrawString(it.Name, font, Brushes.Gray, x + 10, ry); continue; }
+            float ry = y + head + i * rowH; MenuItem it = menu[i];
+            if (it.Change == null) { g.DrawString(it.Name, font, Brushes.Gray, x + chw, ry); continue; }
             bool sel = i == menuRow;
-            if (sel) using (SolidBrush hi = new SolidBrush(Color.FromArgb(40, 70, 130))) g.FillRectangle(hi, x + 4, ry - 1, w - 8, rowH);
-            g.DrawString(it.Name, font, sel ? Brushes.White : Brushes.Silver, x + 22, ry);
-            g.DrawString((sel ? "< " : "  ") + it.Value() + (sel ? " >" : ""), font, sel ? Brushes.Yellow : Brushes.Silver, x + 200, ry);
+            if (sel) using (SolidBrush hi = new SolidBrush(Color.FromArgb(40, 70, 130))) g.FillRectangle(hi, x + 4, ry, w - 8, rowH);
+            g.DrawString(it.Name, font, sel ? Brushes.White : Brushes.Silver, x + chw * 2.5f, ry);
+            g.DrawString((sel ? "< " : "  ") + it.Value() + (sel ? " >" : ""), font, sel ? Brushes.Yellow : Brushes.Silver, x + chw * 25, ry);
         }
-        g.DrawString("Up/Down: select   Left/Right: change   F9: close", font, Brushes.Gray, x + 10, y + hgt - 18);
+        g.DrawString("Up/Down select  Left/Right change  F9 close", font, Brushes.Gray, x + chw, y + hgt - foot + lh * 0.15f);
     }
 
     // drop the silent lead-in and tail of a recording
@@ -1034,35 +1048,35 @@ class Overlay : Form {
         return s + " " + frames.ToString().PadLeft(3);
     }
     // Arrow drawn as lines (the font has no diagonal arrows). cx, cy = centre of a 14px cell.
-    static void DrawArrow(Graphics g, int input, float cx, float cy, Color color) {
+    static void DrawArrow(Graphics g, int input, float cx, float cy, Color color, float size) {   // size: 1 = for a 16px line
         int dx = ((input & 8) != 0 ? 1 : 0) - ((input & 4) != 0 ? 1 : 0);
         int dy = ((input & 2) != 0 ? 1 : 0) - ((input & 1) != 0 ? 1 : 0);   // screen y grows downwards
         if (dx == 0 && dy == 0) return;
-        float len = (dx != 0 && dy != 0) ? 4.5f : 6f;   // keep diagonals the same visual length
+        float len = ((dx != 0 && dy != 0) ? 4.5f : 6f) * size;   // keep diagonals the same visual length
         float tx = cx + dx * len, ty = cy + dy * len, bx = cx - dx * len, by = cy - dy * len;
         // arrowhead: two short strokes back from the tip, 40 degrees either side of the shaft
-        double ang = Math.Atan2(by - ty, bx - tx); float head = 5f;
+        double ang = Math.Atan2(by - ty, bx - tx); float head = 5f * size;
         PointF h1 = new PointF(tx + (float)Math.Cos(ang + 0.7) * head, ty + (float)Math.Sin(ang + 0.7) * head);
         PointF h2 = new PointF(tx + (float)Math.Cos(ang - 0.7) * head, ty + (float)Math.Sin(ang - 0.7) * head);
         for (int pass = 0; pass < 2; pass++) {   // black underlay first, so the arrow reads on any background
-            using (Pen pen = new Pen(pass == 0 ? Color.Black : color, pass == 0 ? 4f : 2f)) {
+            using (Pen pen = new Pen(pass == 0 ? Color.Black : color, (pass == 0 ? 4f : 2f) * Math.Max(1f, size * 0.9f))) {
                 g.DrawLine(pen, bx, by, tx, ty); g.DrawLine(pen, tx, ty, h1.X, h1.Y); g.DrawLine(pen, tx, ty, h2.X, h2.Y);
             }
         }
     }
     void DrawHistory(Graphics g) {
-        float top = offY + 60 * scaleY;
+        float top = offY + 34 * scaleY + 2 * lh + 4;   // below the HP and hit-count lines
         // copy under the lock and draw afterwards: the input thread must never wait for a repaint
         List<int[]>[] copy = new List<int[]>[2];
         lock (State.HistLock) { for (int p = 0; p < 2; p++) { copy[p] = new List<int[]>(); foreach (int[] e in State.History[p]) copy[p].Add(new int[] { e[0], e[1] }); } }
         {
             for (int p = 0; p < 2; p++) {
                 List<int[]> h = copy[p];
-                float x = p == 0 ? offX + 4 * scaleX : offX + 320 * scaleX - 96;
+                float x = p == 0 ? offX + 4 * scaleX : offX + 320 * scaleX - chw * 11 - lh;
                 for (int i = h.Count - 1, row = 0; i >= 0; i--, row++) {
-                    float y = top + row * 16;
-                    DrawArrow(g, h[i][0], x + 7, y + 8, row == 0 ? Color.White : Color.Silver);
-                    Label(g, HistoryText(h[i][0], h[i][1]), x + 16, y, row == 0 ? Brushes.White : Brushes.Silver);
+                    float y = top + row * lh;
+                    DrawArrow(g, h[i][0], x + lh * 0.45f, y + lh * 0.5f, row == 0 ? Color.White : Color.Silver, lh / 16f);
+                    Label(g, HistoryText(h[i][0], h[i][1]), x + lh, y, row == 0 ? Brushes.White : Brushes.Silver);
                 }
             }
         }
@@ -1144,8 +1158,8 @@ class Overlay : Form {
             float top = offY + 34 * scaleY;
             Label(g, "HP " + p1[Addr.Health] + "/" + Addr.MaxHealth, offX + 20 * scaleX, top, Brushes.White);
             Label(g, "HP " + p2[Addr.Health] + "/" + Addr.MaxHealth, offX + 250 * scaleX, top, Brushes.White);
-            if (p2[Addr.HitsTaken] > 0) Label(g, p2[Addr.HitsTaken] + " HIT", offX + 20 * scaleX, top + 18, Brushes.Yellow);
-            if (p1[Addr.HitsTaken] > 0) Label(g, p1[Addr.HitsTaken] + " HIT", offX + 250 * scaleX, top + 18, Brushes.Yellow);
+            if (p2[Addr.HitsTaken] > 0) Label(g, p2[Addr.HitsTaken] + " HIT", offX + 20 * scaleX, top + lh, Brushes.Yellow);
+            if (p1[Addr.HitsTaken] > 0) Label(g, p1[Addr.HitsTaken] + " HIT", offX + 250 * scaleX, top + lh, Brushes.Yellow);
         }
         string mode = State.Recording ? "REC S" + (State.Slot + 1) + " " + State.SlotInput[State.Slot].Count + "f"
                     : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
@@ -1154,19 +1168,45 @@ class Overlay : Form {
                     + (State.HitAction != 0 ? " HIT:" + State.ActionNames[State.HitAction] : "") + (State.DownAction != 0 ? " DOWN:" + State.ActionNames[State.DownAction] : "") + (State.Ukemi ? " UKEMI" : "") + (State.GuardAction != 0 ? " GUARD:" + (State.GuardAction >= 3 ? "GC" : State.GuardNames[State.GuardAction].Substring(0, 4)) : "");
         string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit";
         if (State.InFight && State.ShowHistory) DrawHistory(g);
-        Label(g, line, 6, Height - 22, State.Recording ? Brushes.Red : Brushes.Lime);
-        if (messageFrames > 0) Label(g, message, 6, Height - 42, Brushes.Yellow);
-        else if ((State.HitAction != 0 || State.DownAction != 0 || State.GuardAction != 0 || State.Test) && State.RevInfo != "") Label(g, State.RevInfo, 6, Height - 42, Brushes.Silver);
+        Label(g, line, 6, Height - lh - 4, State.Recording ? Brushes.Red : Brushes.Lime);
+        if (messageFrames > 0) Label(g, message, 6, Height - 2 * lh - 6, Brushes.Yellow);
+        else if ((State.HitAction != 0 || State.DownAction != 0 || State.GuardAction != 0 || State.Test) && State.RevInfo != "") Label(g, State.RevInfo, 6, Height - 2 * lh - 6, Brushes.Silver);
         if (menuOpen) DrawMenu(g);
         if (Held(Keys.ControlKey)) {
             using (Pen pen = new Pen(Color.Orange, 1f)) g.DrawRectangle(pen, offX, offY, 320 * scaleX - 1, 224 * scaleY - 1);
-            Label(g, string.Format("layout x={0:0} y={1:0} sx={2:0.000} sy={3:0.000}  Ctrl+arrows move, PgUp/PgDn size, Home/End width, 0 reset", offX, offY, scaleX, scaleY), 6, Height - 62, Brushes.Orange);
+            Label(g, string.Format("layout x={0:0} y={1:0} sx={2:0.000} sy={3:0.000}  Ctrl+arrows move, PgUp/PgDn size, Home/End width, 0 reset", offX, offY, scaleX, scaleY), 6, Height - 3 * lh - 8, Brushes.Orange);
+        }
+    }
+
+    // --preview WIDTH HEIGHT FILE : draws the menu, the status line and sample input history for a game window
+    // of that size into a PNG, without the game. Used to check the layout at different window sizes.
+    static void Preview(int w, int h, string path) {
+        using (Overlay o = new Overlay()) using (Bitmap bmp = new Bitmap(w, h)) using (Graphics g = Graphics.FromImage(bmp)) {
+            o.timer.Stop();
+            o.ClientSize = new Size(w, h); o.LoadLayout(w, h); o.FitFont(h);
+            g.Clear(Color.FromArgb(40, 60, 90));
+            g.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
+            lock (State.HistLock) {
+                int[][] sample = { new[] { 0x02, 12 }, new[] { 0x0A, 3 }, new[] { 0x08, 2 }, new[] { 0x18, 4 }, new[] { 0x00, 146 }, new[] { 0x05, 7 }, new[] { 0x40, 3 } };
+                foreach (int[] e in sample) { State.History[0].Add(e); State.History[1].Add(e); }
+            }
+            o.DrawHistory(g);
+            float top = o.offY + 34 * o.scaleY;
+            o.Label(g, "HP 103/103", o.offX + 20 * o.scaleX, top, Brushes.White);
+            o.Label(g, "3 HIT", o.offX + 20 * o.scaleX, top + o.lh, Brushes.Yellow);
+            o.Label(g, "HP 87/103", o.offX + 250 * o.scaleX, top, Brushes.White);
+            o.Label(g, "DUMMY GUARD [S1 DOWN:MOVE UKEMI]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit", 6, h - o.lh - 4, Brushes.Lime);
+            o.Label(g, "REV on time", 6, h - 2 * o.lh - 6, Brushes.Silver);
+            o.DrawMenu(g);
+            bmp.Save(path);
         }
     }
 
     [STAThread]
     static void Main() {
         SetProcessDPIAware();
+        string[] pv = Environment.GetCommandLineArgs();
+        if (pv.Length == 5 && pv[1] == "--preview") { Preview(int.Parse(pv[2]), int.Parse(pv[3]), pv[4]); return; }
         if (!Mem.Attach()) {
             MessageBox.Show("KingOfFighters98UM_x64.exe is not running (or could not be opened).", "KOF98 Trainer");
             return;
