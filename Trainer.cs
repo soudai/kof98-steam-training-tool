@@ -42,6 +42,8 @@ static class Addr {
     // offsets inside an object
     public const int ScreenX = 0x24, PosY = 0x26, Facing = 0x38, Status = 0x7C;
     public const int Health = 0x138, HitsTaken = 0x1B0, PushBox = 0xA4;
+    public const int StunState = 0x7E;        // 0 free, 1 guarding, 2 hitstun
+    public const int BlockFlag = 0x179;       // 1 after an attack was blocked, until recovery
     public const byte MaxHealth = 0x67;
 }
 
@@ -161,10 +163,46 @@ static class State {
     public static volatile bool Playing;
     public static volatile bool Loop;
     public static volatile int PlayIndex;
-    public static readonly object RecLock = new object();
-    public static List<byte> RecInput = new List<byte>();
-    public static List<byte> RecFacing = new List<byte>();
     public static readonly string[] StanceNames = { "OFF", "CROUCH", "GUARD", "CROUCH GUARD", "JUMP" };
+
+    // Recording slots. Each holds one raw 2P pad byte per frame plus 2P's facing at that frame.
+    public const int SlotCount = 5;
+    public static readonly object RecLock = new object();
+    public static readonly List<byte>[] SlotInput = new List<byte>[SlotCount];
+    public static readonly List<byte>[] SlotFacing = new List<byte>[SlotCount];
+    public static volatile int Slot;        // slot selected for recording / manual playback
+    public static volatile int PlaySlot;    // slot being played
+    public static volatile bool RandomSlot; // playback picks a random non-empty slot
+    public static volatile int MaxDelay;    // playback starts after a random 0..MaxDelay frames
+    public static volatile int DelayLeft;
+    public static volatile int Reversal;    // bit0: play when 2P leaves hitstun, bit1: when 2P leaves blockstun
+    public static readonly string[] ReversalNames = { "OFF", "AFTER HIT", "AFTER GUARD", "AFTER HIT+GUARD" };
+    static readonly Random rng = new Random();
+
+    // Input history (run-length: input byte, frames held), newest last. [0] = 1P, [1] = 2P.
+    public static volatile bool ShowHistory = true;
+    public static readonly object HistLock = new object();
+    public static readonly List<int[]>[] History = { new List<int[]>(), new List<int[]>() };
+
+    static State() { for (int i = 0; i < SlotCount; i++) { SlotInput[i] = new List<byte>(); SlotFacing[i] = new List<byte>(); } }
+
+    // Starts playback of the selected slot (or a random recorded one). False if nothing is recorded.
+    public static bool StartPlayback() {
+        lock (RecLock) {
+            int slot = Slot;
+            if (RandomSlot) {
+                List<int> filled = new List<int>();
+                for (int i = 0; i < SlotCount; i++) if (SlotInput[i].Count > 0) filled.Add(i);
+                if (filled.Count == 0) return false;
+                slot = filled[rng.Next(filled.Count)];
+            }
+            if (SlotInput[slot].Count == 0) return false;
+            PlaySlot = slot; PlayIndex = 0;
+            DelayLeft = MaxDelay > 0 ? rng.Next(MaxDelay + 1) : 0;
+            Playing = true;
+            return true;
+        }
+    }
 }
 
 // Once per game frame: records the 2P input, or feeds the next recorded / dummy input.
@@ -223,6 +261,34 @@ static class InputWorker {
         timeBeginPeriod(1);
         try { Loop(); } finally { InputSource.Restore(); timeEndPeriod(1); }
     }
+    static void SampleHistory() {
+        if (!State.ShowHistory) return;
+        int[] addr = { Addr.P1Input, Addr.P2Input };
+        lock (State.HistLock) {
+            for (int p = 0; p < 2; p++) {
+                int v = Mem.U8(addr[p]);
+                List<int[]> h = State.History[p];
+                if (h.Count > 0 && h[h.Count - 1][0] == v) { if (h[h.Count - 1][1] < 999) h[h.Count - 1][1]++; }
+                else { h.Add(new int[] { v, 1 }); if (h.Count > 18) h.RemoveAt(0); }
+            }
+        }
+    }
+
+    // 2P's stun state byte: 0 = free, 1 = guarding (from guard pose until blockstun ends), 2 = hitstun.
+    // BlockFlag is 1 only once an attack has actually been blocked, which tells a real block
+    // apart from a guard pose against a whiffed attack.
+    static int prevStun; static bool blocked;
+    static void DetectReversal() {
+        int stun = Mem.U8(Addr.P2 + Addr.StunState);
+        if (stun == 1 && Mem.U8(Addr.P2 + Addr.BlockFlag) == 1) blocked = true;
+        if (stun == 0 && prevStun != 0 && !State.Recording && !State.Playing) {
+            int mode = State.Reversal;
+            if ((prevStun == 2 && (mode & 1) != 0) || (prevStun == 1 && blocked && (mode & 2) != 0)) State.StartPlayback();
+        }
+        if (stun != 1) blocked = false;
+        prevStun = stun;
+    }
+
     static int guardFrames;
     static void Loop() {
         ushort lastFrame = 0;
@@ -231,6 +297,15 @@ static class InputWorker {
             if (!State.InFight) {   // menus, intros, win poses: hand the pads back
                 State.Playing = false; State.Recording = false;
                 InputSource.Restore(); Thread.Sleep(20); continue;
+            }
+            ushort frame = Mem.U16(Addr.FrameCounter);
+            bool newFrame = frame != lastFrame;
+            byte facing = 0;
+            if (newFrame) {
+                lastFrame = frame;
+                facing = Mem.U8(Addr.P2 + Addr.Facing);
+                SampleHistory();
+                DetectReversal();
             }
             bool rec = State.Recording, play = State.Playing; int stance = State.Stance;
 
@@ -247,27 +322,30 @@ static class InputWorker {
                 InputSource.Set(InputSource.P2Read, Addr.OverrideByte);
             } else InputSource.Restore();
 
-            ushort frame = Mem.U16(Addr.FrameCounter);
-            if (frame != lastFrame) {
-                lastFrame = frame;
-                byte facing = Mem.U8(Addr.P2 + Addr.Facing);
+            if (newFrame) {
                 if (rec) {
                     lock (State.RecLock) {
-                        if (State.RecInput.Count < 60 * 60) {   // cap at 60 seconds
-                            State.RecInput.Add(Mem.U8(Addr.P2Raw));   // the raw byte, so replaying it reproduces the same presses
-                            State.RecFacing.Add(facing);
+                        List<byte> input = State.SlotInput[State.Slot];
+                        if (input.Count < 60 * 60) {   // cap at 60 seconds
+                            input.Add(Mem.U8(Addr.P2Raw));   // the raw byte, so replaying it reproduces the same presses
+                            State.SlotFacing[State.Slot].Add(facing);
                         } else State.Recording = false;
                     }
                 } else if (play) {
                     byte v = 0;
-                    lock (State.RecLock) {
-                        int i = State.PlayIndex;
-                        if (i < State.RecInput.Count) {
-                            v = State.RecInput[i];
-                            if (State.RecFacing[i] != facing) v = SwapLR(v);   // auto-turn
-                            State.PlayIndex = i + 1;
-                        } else if (State.Loop && State.RecInput.Count > 0) State.PlayIndex = 0;
-                        else State.Playing = false;
+                    if (State.DelayLeft > 0) State.DelayLeft--;   // random start delay: stay neutral
+                    else {
+                        bool finished = false;
+                        lock (State.RecLock) {
+                            List<byte> input = State.SlotInput[State.PlaySlot];
+                            int i = State.PlayIndex;
+                            if (i < input.Count) {
+                                v = input[i];
+                                if (State.SlotFacing[State.PlaySlot][i] != facing) v = SwapLR(v);   // auto-turn
+                                State.PlayIndex = i + 1;
+                            } else finished = true;
+                        }
+                        if (finished && !(State.Loop && State.StartPlayback())) State.Playing = false;   // a loop re-rolls slot and delay
                     }
                     Mem.W8(Addr.OverrideByte, v);
                 } else if (stance != 0) {
@@ -376,28 +454,54 @@ class Overlay : Form {
     }
 
     void HandleKeys(int cw, int ch) {
-        if (Pressed(Keys.F1)) { State.ShowBoxes = !State.ShowBoxes; Say("HITBOX " + (State.ShowBoxes ? "ON" : "OFF")); }
-        if (Pressed(Keys.F2)) { State.RefillHealth = !State.RefillHealth; Say("HP REFILL " + (State.RefillHealth ? "ON" : "OFF")); }
-        if (Pressed(Keys.F3)) { State.Stance = (State.Stance + 1) % State.StanceNames.Length; Say("DUMMY " + State.StanceNames[State.Stance]); }
-        if (Pressed(Keys.F4)) { State.FreezeTimer = !State.FreezeTimer; Say("INFINITE TIME " + (State.FreezeTimer ? "ON" : "OFF")); }
-        if (Pressed(Keys.F5) && InputSource.Supported) {
-            if (!State.Recording) {
-                State.Playing = false;
-                lock (State.RecLock) { State.RecInput.Clear(); State.RecFacing.Clear(); }
-                State.Recording = true; Say("REC: your pad now controls 2P (1P stands still)");
-            } else { State.Recording = false; TrimRecording(); Say("REC STOP " + State.RecInput.Count + "f"); }
-        }
-        if (Pressed(Keys.F6) && InputSource.Supported) {
-            if (State.Playing) { State.Playing = false; Say("PLAY STOP"); }
-            else if (State.RecInput.Count > 0) {
-                if (State.Recording) { State.Recording = false; TrimRecording(); }
-                State.PlayIndex = 0; State.Playing = true; Say("PLAY");
-            } else Say("NOTHING RECORDED");
-        }
-        if (Pressed(Keys.F7)) { State.Loop = !State.Loop; Say("LOOP " + (State.Loop ? "ON" : "OFF")); }
-        if (Pressed(Keys.F8)) { State.Running = false; Close(); return; }
+        bool shift = Held(Keys.ShiftKey), ctrl = Held(Keys.ControlKey);
+        // read every key each tick so edge detection stays correct whichever modifier is held
+        bool f1 = Pressed(Keys.F1), f2 = Pressed(Keys.F2), f3 = Pressed(Keys.F3), f4 = Pressed(Keys.F4);
+        bool f5 = Pressed(Keys.F5), f6 = Pressed(Keys.F6), f7 = Pressed(Keys.F7), f12 = Pressed(Keys.F12), f9 = Pressed(Keys.F9);
+        bool keyS = Pressed(Keys.S), keyL = Pressed(Keys.L);
+        bool[] digit = new bool[State.SlotCount];
+        for (int i = 0; i < State.SlotCount; i++) digit[i] = Pressed(Keys.D1 + i);
 
-        if (Held(Keys.ControlKey)) {   // layout adjustment
+        if (shift && !ctrl) {   // Shift + F-key: secondary toggles
+            if (f1) { State.ShowHistory = !State.ShowHistory; Say("INPUT HISTORY " + (State.ShowHistory ? "ON" : "OFF")); }
+            if (f6) { State.RandomSlot = !State.RandomSlot; Say("RANDOM SLOT " + (State.RandomSlot ? "ON" : "OFF")); }
+            if (f7) {
+                int[] steps = { 0, 15, 30, 60 }; int i = Array.IndexOf(steps, State.MaxDelay);
+                State.MaxDelay = steps[(i + 1) % steps.Length];
+                Say("RANDOM START DELAY " + (State.MaxDelay == 0 ? "OFF" : "0-" + State.MaxDelay + "f"));
+            }
+        } else if (!ctrl) {
+            if (f1) { State.ShowBoxes = !State.ShowBoxes; Say("HITBOX " + (State.ShowBoxes ? "ON" : "OFF")); }
+            if (f2) { State.RefillHealth = !State.RefillHealth; Say("HP REFILL " + (State.RefillHealth ? "ON" : "OFF")); }
+            if (f3) { State.Stance = (State.Stance + 1) % State.StanceNames.Length; Say("DUMMY " + State.StanceNames[State.Stance]); }
+            if (f4) { State.FreezeTimer = !State.FreezeTimer; Say("INFINITE TIME " + (State.FreezeTimer ? "ON" : "OFF")); }
+            if (f5 && InputSource.Supported) {
+                if (!State.Recording) {
+                    State.Playing = false;
+                    lock (State.RecLock) { State.SlotInput[State.Slot].Clear(); State.SlotFacing[State.Slot].Clear(); }
+                    State.Recording = true; Say("REC SLOT " + (State.Slot + 1) + ": your 1P pad now controls 2P");
+                } else { State.Recording = false; TrimRecording(); Say("REC STOP " + State.SlotInput[State.Slot].Count + "f"); }
+            }
+            if (f6 && InputSource.Supported) {
+                if (State.Playing) { State.Playing = false; Say("PLAY STOP"); }
+                else {
+                    if (State.Recording) { State.Recording = false; TrimRecording(); }
+                    Say(State.StartPlayback() ? "PLAY SLOT " + (State.PlaySlot + 1) : "NOTHING RECORDED");
+                }
+            }
+            if (f7) { State.Loop = !State.Loop; Say("LOOP " + (State.Loop ? "ON" : "OFF")); }
+            if (f12) { State.Running = false; Close(); return; }
+            if (f9) { State.Reversal = (State.Reversal + 1) % State.ReversalNames.Length; Say("REVERSAL " + State.ReversalNames[State.Reversal]); }
+        } else {   // Ctrl: slots and files
+            for (int i = 0; i < State.SlotCount; i++) {
+                if (!digit[i] || State.Recording) continue;
+                State.Slot = i; Say("SLOT " + (i + 1) + " (" + State.SlotInput[i].Count + "f)");
+            }
+            if (keyS) Say(SaveSlots() ? "SAVED recordings.txt" : "SAVE FAILED");
+            if (keyL) Say(LoadSlots() ? "LOADED recordings.txt" : "LOAD FAILED (no recordings.txt?)");
+        }
+
+        if (ctrl) {   // layout adjustment
             bool changed = false; float step = Held(Keys.ShiftKey) ? 8f : 1f;
             if (Held(Keys.Left)) { offX -= step; changed = true; }
             if (Held(Keys.Right)) { offX += step; changed = true; }
@@ -415,12 +519,84 @@ class Overlay : Form {
     // drop the silent lead-in and tail of a recording
     void TrimRecording() {
         lock (State.RecLock) {
-            int first = State.RecInput.FindIndex(delegate(byte b) { return b != 0; });
-            if (first < 0) { State.RecInput.Clear(); State.RecFacing.Clear(); return; }
-            int last = State.RecInput.FindLastIndex(delegate(byte b) { return b != 0; });
-            int len = last - first + 2; if (first + len > State.RecInput.Count) len = State.RecInput.Count - first;
-            State.RecInput = State.RecInput.GetRange(first, len);
-            State.RecFacing = State.RecFacing.GetRange(first, len);
+            List<byte> input = State.SlotInput[State.Slot], facing = State.SlotFacing[State.Slot];
+            int first = input.FindIndex(delegate(byte b) { return b != 0; });
+            if (first < 0) { input.Clear(); facing.Clear(); return; }
+            int last = input.FindLastIndex(delegate(byte b) { return b != 0; });
+            int len = last - first + 2; if (first + len > input.Count) len = input.Count - first;
+            List<byte> i2 = input.GetRange(first, len), f2 = facing.GetRange(first, len);
+            input.Clear(); input.AddRange(i2); facing.Clear(); facing.AddRange(f2);
+        }
+    }
+
+    // recordings.txt next to the exe: one line per slot, "<input bytes as hex>;<facing bytes as hex>"
+    string SlotsPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "recordings.txt"); } }
+    static string ToHex(List<byte> b) { return BitConverter.ToString(b.ToArray()).Replace("-", ""); }
+    static List<byte> FromHex(string s) {
+        List<byte> r = new List<byte>();
+        for (int i = 0; i + 1 < s.Length; i += 2) r.Add(Convert.ToByte(s.Substring(i, 2), 16));
+        return r;
+    }
+    bool SaveSlots() {
+        try {
+            string[] lines = new string[State.SlotCount];
+            lock (State.RecLock) for (int i = 0; i < State.SlotCount; i++) lines[i] = ToHex(State.SlotInput[i]) + ";" + ToHex(State.SlotFacing[i]);
+            File.WriteAllLines(SlotsPath, lines);
+            return true;
+        } catch { return false; }
+    }
+    bool LoadSlots() {
+        try {
+            if (State.Recording || State.Playing) return false;
+            string[] lines = File.ReadAllLines(SlotsPath);
+            lock (State.RecLock) {
+                for (int i = 0; i < State.SlotCount && i < lines.Length; i++) {
+                    string[] parts = lines[i].Split(';');
+                    if (parts.Length != 2) continue;
+                    List<byte> input = FromHex(parts[0]), facing = FromHex(parts[1]);
+                    if (input.Count != facing.Count) continue;
+                    State.SlotInput[i].Clear(); State.SlotInput[i].AddRange(input);
+                    State.SlotFacing[i].Clear(); State.SlotFacing[i].AddRange(facing);
+                }
+            }
+            return true;
+        } catch { return false; }
+    }
+
+    // One history row: direction arrow (as pressed, not mirrored by facing), buttons, frames held.
+    static string HistoryText(int input, int frames) {
+        string s = ((input & 0x10) != 0 ? "A" : " ") + ((input & 0x20) != 0 ? "B" : " ") + ((input & 0x40) != 0 ? "C" : " ") + ((input & 0x80) != 0 ? "D" : " ");
+        return s + " " + frames.ToString().PadLeft(3);
+    }
+    // Arrow drawn as lines (the font has no diagonal arrows). cx, cy = centre of a 14px cell.
+    static void DrawArrow(Graphics g, int input, float cx, float cy, Color color) {
+        int dx = ((input & 8) != 0 ? 1 : 0) - ((input & 4) != 0 ? 1 : 0);
+        int dy = ((input & 2) != 0 ? 1 : 0) - ((input & 1) != 0 ? 1 : 0);   // screen y grows downwards
+        if (dx == 0 && dy == 0) return;
+        float len = (dx != 0 && dy != 0) ? 4.5f : 6f;   // keep diagonals the same visual length
+        float tx = cx + dx * len, ty = cy + dy * len, bx = cx - dx * len, by = cy - dy * len;
+        // arrowhead: two short strokes back from the tip, 40 degrees either side of the shaft
+        double ang = Math.Atan2(by - ty, bx - tx); float head = 5f;
+        PointF h1 = new PointF(tx + (float)Math.Cos(ang + 0.7) * head, ty + (float)Math.Sin(ang + 0.7) * head);
+        PointF h2 = new PointF(tx + (float)Math.Cos(ang - 0.7) * head, ty + (float)Math.Sin(ang - 0.7) * head);
+        for (int pass = 0; pass < 2; pass++) {   // black underlay first, so the arrow reads on any background
+            using (Pen pen = new Pen(pass == 0 ? Color.Black : color, pass == 0 ? 4f : 2f)) {
+                g.DrawLine(pen, bx, by, tx, ty); g.DrawLine(pen, tx, ty, h1.X, h1.Y); g.DrawLine(pen, tx, ty, h2.X, h2.Y);
+            }
+        }
+    }
+    void DrawHistory(Graphics g) {
+        float top = offY + 60 * scaleY;
+        lock (State.HistLock) {
+            for (int p = 0; p < 2; p++) {
+                List<int[]> h = State.History[p];
+                float x = p == 0 ? offX + 4 * scaleX : offX + 320 * scaleX - 96;
+                for (int i = h.Count - 1, row = 0; i >= 0; i--, row++) {
+                    float y = top + row * 16;
+                    DrawArrow(g, h[i][0], x + 7, y + 8, row == 0 ? Color.White : Color.Silver);
+                    Label(g, HistoryText(h[i][0], h[i][1]), x + 16, y, row == 0 ? Brushes.White : Brushes.Silver);
+                }
+            }
         }
     }
 
@@ -503,10 +679,13 @@ class Overlay : Form {
             if (p2[Addr.HitsTaken] > 0) Label(g, p2[Addr.HitsTaken] + " HIT", offX + 20 * scaleX, top + 18, Brushes.Yellow);
             if (p1[Addr.HitsTaken] > 0) Label(g, p1[Addr.HitsTaken] + " HIT", offX + 250 * scaleX, top + 18, Brushes.Yellow);
         }
-        string mode = State.Recording ? "REC " + State.RecInput.Count + "f"
-                    : State.Playing ? "PLAY " + State.PlayIndex + "/" + State.RecInput.Count + (State.Loop ? " LOOP" : "")
+        string mode = State.Recording ? "REC S" + (State.Slot + 1) + " " + State.SlotInput[State.Slot].Count + "f"
+                    : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
                     : "DUMMY " + State.StanceNames[State.Stance];
-        string line = (State.InFight ? "" : "(waiting for a round) ") + mode + "   F1 box  F2 hp  F3 dummy  F4 time  F5 rec  F6 play  F7 loop  F8 quit";
+        string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
+                    + (State.Reversal != 0 ? " REV:" + State.ReversalNames[State.Reversal] : "");
+        string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F9 reversal F12 quit";
+        if (State.InFight && State.ShowHistory) DrawHistory(g);
         Label(g, line, 6, Height - 22, State.Recording ? Brushes.Red : Brushes.Lime);
         if (messageFrames > 0) Label(g, message, 6, Height - 42, Brushes.Yellow);
         if (Held(Keys.ControlKey)) {
