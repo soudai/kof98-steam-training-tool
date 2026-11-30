@@ -47,8 +47,9 @@ static class Addr {
     public const int Health = 0x138, HitsTaken = 0x1B0, PushBox = 0xA4;
     public const int Stocks = 0x1E3;           // power stocks (ADVANCED gauge); the gauge itself is the byte at 0xE9, full at 0x80
     public const byte MaxStocks = 3;
+    public const int CharId = 0x70;           // character id, in character-select order (Kyo 0 ... Iori 0x1B ...)
     public const int StunState = 0x7E;        // 0 free, 1 guarding, 2 hitstun
-    public const int BlockFlag = 0x179;       // 1 after an attack was blocked, until recovery
+    public const int BlockFlag = 0x179;       // 1 after a block for some characters only; not used for detection
     public const byte MaxHealth = 0x67;
 }
 
@@ -191,7 +192,9 @@ static class State {
     public static volatile int MoveMotion = 3, MoveButton;   // preset move: index into Moves.Motions / Moves.Buttons (default 623+A)
     public static volatile int RevDelay;     // extra frames on top of the fastest timing
     public static volatile string RevInfo = "";
-    public static volatile bool Test; public static int TestMode = 1, TestRuns = 5; public static bool TestChain;
+    public static volatile bool Test; public static int TestMode = 1, TestRuns = 5, TestP1Motion, TestP1Button; public static bool TestChain;
+    // measurement of the input buffer (--exp-lead a,b,c [--exp-gap a,b,c]); CurLead < 0 = normal operation
+    public static int[] ExpLeads, ExpGaps; public static volatile int CurLead = -1, CurGap;
     public static bool OpenMenuAtStart;   // --menu   // self test: 1 = sweep (knockdown), 2 = standing C
     public static readonly string[] ActionNames = { "OFF", "MOVE", "SLOT" };
     public static readonly string[] GuardNames = { "OFF", "MOVE (after guard)", "SLOT (after guard)", "GUARD CANCEL C+D", "GUARD CANCEL A+B", "GUARD CANCEL 4+A+B" };
@@ -304,14 +307,54 @@ static class InputWorker {
     // frames pass from entering it until 2P is free. Once a routine has given the same number
     // twice it is trusted and used to predict T.
     const int ButtonLead = 2;
+    const int BufferLead = 6;                   // middle of the 1..9 frame window in which a held button is buffered
     static long absFrame;                       // frames counted since the tool attached
     static readonly byte[] p2Buf = new byte[0x200];
-    static readonly Dictionary<uint, int[]> learned = new Dictionary<uint, int[]>();   // routine -> { frames until free, times seen equal }
+    // Timings: frames from entering a routine until 2P is free. Keyed by character, the routine before it and the
+    // routine itself, because the same routine can last differently depending on how 2P got there.
+    // Known values come from the per-character tables (wake-up, fall breaker); everything else is measured
+    // while playing and kept in learned.txt next to the exe, so each situation only has to be seen once ever.
+    static readonly Dictionary<ulong, int> learned = new Dictionary<ulong, int>();
+    static bool learnedDirty;
+    static ulong Key(int ch, uint prev, uint routine) { return ((ulong)(uint)ch << 48) | ((ulong)(prev & 0xFFFFFF) << 24) | (routine & 0xFFFFFF); }
+    const uint FallBreakRoutine = 0x100797;
+    static bool Known(int ch, uint prev, uint routine, out int frames) {
+        if (learned.TryGetValue(Key(ch, prev, routine), out frames)) return true;
+        if (ch >= 0 && ch < CharData.Names.Length) {
+            if (routine == GetUpRoutine) { frames = CharData.WakeFaceUp[ch]; return true; }
+            if (routine == FallBreakRoutine) { frames = CharData.FallBreaker[ch]; return true; }
+        }
+        frames = 0; return false;
+    }
+    static string LearnedPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "learned.txt"); } }
+    public static void LoadLearned() {
+        try {
+            if (!File.Exists(LearnedPath)) return;
+            foreach (string line in File.ReadAllLines(LearnedPath)) {
+                string[] t = line.Split(' ');
+                if (t.Length != 4) continue;
+                learned[Key(Convert.ToInt32(t[0], 16), Convert.ToUInt32(t[1], 16), Convert.ToUInt32(t[2], 16))] = int.Parse(t[3]);
+            }
+        } catch { }
+    }
+    public static void SaveLearned() {
+        if (!learnedDirty) return;
+        try {
+            List<string> lines = new List<string>();
+            foreach (KeyValuePair<ulong, int> e in learned)
+                lines.Add(string.Format("{0:X2} {1:X6} {2:X6} {3}", e.Key >> 48, (e.Key >> 24) & 0xFFFFFF, e.Key & 0xFFFFFF, e.Value));
+            File.WriteAllLines(LearnedPath, lines.ToArray());
+            learnedDirty = false;
+        } catch { }
+    }
     static readonly List<long[]> entered = new List<long[]>();                           // this episode: { routine, frame entered }
     static bool busy, sawHit, sawBlock, predicted, down; static uint lastRoutine; static long busySince;
-    // Routine ids of a knockdown: falling / bouncing / lying, then getting up. Common to the characters seen so far.
-    const uint FallFirst = 0x10064B, FallLast = 0x100651, GetUpRoutine = 0x101277;
-    static bool Falling { get { return busy && sawHit && lastRoutine >= FallFirst && lastRoutine <= FallLast; } }
+    // Routine ids of a knockdown, common to all characters seen. There are several ways down (sweep 0x10064B..,
+    // launch 0x100612.., blow-away 0x10069B..); all of them lie between 0x100610 and 0x1006C6, except that the
+    // blockstun routines 0x100684..0x10068C sit in the middle. All end in the get-up routine.
+    const uint GetUpRoutine = 0x101277, GetUpLast = 0x1006C6;
+    static bool IsKnockdown(uint r) { return r == GetUpRoutine || (r >= 0x100610 && r <= GetUpLast && !(r >= 0x100680 && r <= 0x100690)); }
+    static bool Falling { get { return busy && sawHit && down && lastRoutine != GetUpRoutine && lastRoutine != GetUpLast; } }
 
     static byte[] script;                       // scripted input, one byte per frame
     static long scriptStart;                    // frame on which script[0] is read by the game
@@ -328,27 +371,53 @@ static class InputWorker {
     }
     // buttonFrame = frame on which the button (or the first recorded input) should be read
     static long plannedFrame = -1;   // frame on which the scheduled button / first recorded input is due
-    static void Schedule(int action, long buttonFrame, byte facing) {
-        if (ScriptRunning || State.Playing) return;
+    static bool plannedBuffered;     // the scheduled move relies on the game's input buffer (button held early)
+    // freeFrame = the frame 2P is expected to become free on (T). predictedT = it is a prediction; otherwise
+    // 2P is free already and the move simply goes out as soon as possible.
+    static void Schedule(int action, long freeFrame, bool predictedT, byte facing) {
+        if (State.Playing) return;
         if (action == 1) {
-            int bi; byte[] seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi);
+            // Measured input buffer: with the button held down, a move whose button was first read 1..9 frames
+            // before T starts on T (or one frame later); 10 or more frames early and nothing comes out at all.
+            // So the fastest reversal aims the button at T - BufferLead and holds it until after T, which leaves
+            // a few frames of slack on both sides. A requested delay cannot use the buffer: it needs the exact frame.
+            // Rolls (A+B) are not buffered by the game: held early they never come out, so they use the exact frame too.
+            bool buffered = predictedT && State.RevDelay == 0 && State.CurLead < 0 && !Moves.FixesButton(State.MoveMotion);
+            long buttonFrame = !predictedT ? freeFrame + State.RevDelay
+                             : buffered ? freeFrame - BufferLead : freeFrame - ButtonLead + State.RevDelay;
+            int hold = buffered ? BufferLead + 5 : 3, gap = 0;
+            if (State.CurLead >= 0 && predictedT) {   // measurement runs: explicit lead and gap
+                buttonFrame = freeFrame - State.CurLead; hold = State.CurLead + 4; gap = State.CurGap;
+            }
+            if (ScriptRunning) {
+                // keep a script whose button is already going out, or which aims at (nearly) the same frame
+                if (absFrame + 1 >= plannedFrame || Math.Abs(plannedFrame - buttonFrame) <= 2) return;
+            }
+            int bi; byte[] seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi, gap, hold);
             long start = buttonFrame - bi;
             if (start <= absFrame) start = absFrame + 1;   // too late for the whole motion: start right away
-            script = seq; scriptStart = start; pendingPlay = -1; plannedFrame = start + bi;
+            script = seq; scriptStart = start; pendingPlay = -1; plannedFrame = start + bi; plannedBuffered = buffered;
         } else if (action == 2) {
-            pendingPlay = Math.Max(buttonFrame, absFrame + 1); script = null; plannedFrame = pendingPlay;
+            if (ScriptRunning) return;
+            long startFrame = predictedT ? freeFrame - ButtonLead + State.RevDelay : freeFrame + State.RevDelay;
+            pendingPlay = Math.Max(startFrame, absFrame + 1); script = null; plannedFrame = pendingPlay; plannedBuffered = false;
         }
     }
     static void Track(byte facing) {
         uint routine = BitConverter.ToUInt32(p2Buf, 0);
-        bool hitNow = p2Buf[Addr.HitsTaken] > 0, guardNow = p2Buf[Addr.StunState] == 1;
+        // A block shows as the blockstun routines (0x100684..0x10068C). The stun byte stays 1 from there until
+        // 2P is free again, but it is also 1 in a guard pose, at the start of a jump and during a fall breaker,
+        // so on its own it does not mean "guarding". (The flag at +0x179 is not set for every character.)
+        bool blockRoutine = routine >= 0x100684 && routine <= 0x10068C;
+        bool hitNow = p2Buf[Addr.HitsTaken] > 0;
+        bool guardNow = p2Buf[Addr.StunState] == 1 && (blockRoutine || (busy && sawBlock));
         if (!busy) {
             if (!hitNow && !guardNow) return;
             busy = true; busySince = absFrame; sawHit = false; sawBlock = false; predicted = false; down = false; lastRoutine = 0; entered.Clear();
         }
         sawHit |= hitNow;
         if (absFrame - busySince > 900) { busy = false; return; }   // safety net: never stay "busy" forever
-        if (guardNow && p2Buf[Addr.BlockFlag] == 1 && !sawBlock) {
+        if (guardNow && !sawBlock) {
             sawBlock = true;
             // guard cancel: has to be pressed during blockstun, so it goes out as soon as the block is seen
             int g = State.GuardAction;
@@ -362,15 +431,17 @@ static class InputWorker {
         bool free = !hitNow && !guardNow && (p2Buf[Addr.Status] & 0x80) == 0;
         if (!free) {
             if (routine != lastRoutine) {
-                lastRoutine = routine; entered.Add(new long[] { routine, absFrame });
-                if (!down && ((routine >= FallFirst && routine <= FallLast) || routine == GetUpRoutine)) {
+                uint prevRoutine = lastRoutine;
+                lastRoutine = routine; entered.Add(new long[] { routine, absFrame, prevRoutine });
+                if (!down && IsKnockdown(routine)) {
                     down = true;   // it turned out to be a knockdown: drop anything planned for a standing hit
                     if (!ScriptRunning) script = null;
                     pendingPlay = -1; predicted = false;
                 }
-                int[] known; int action = EndAction();
-                if (action != 0 && !State.Recording && learned.TryGetValue(routine, out known) && known[1] >= 2) {
-                    Schedule(action, absFrame + known[0] - ButtonLead + State.RevDelay, facing);
+                int known; int action = EndAction();
+                // a later routine of the same episode (whose remaining time varies less) replaces an earlier prediction
+                if (action != 0 && !State.Recording && Known(p2Buf[Addr.CharId], prevRoutine, routine, out known)) {
+                    Schedule(action, absFrame + known, true, facing);
                     predicted = true;
                 }
             }
@@ -379,23 +450,26 @@ static class InputWorker {
         // free on this frame (= T). Was a predicted reversal due on T - ButtonLead (+ delay), give or take a frame?
         busy = false;
         int act = EndAction();
-        bool onTime = predicted && act != 0 && Math.Abs(plannedFrame - (absFrame - ButtonLead + State.RevDelay)) <= 1;
-        if (!onTime) {
+        long early = absFrame - plannedFrame;   // how many frames before T the button was (to be) read
+        bool onTime = predicted && act != 0 && (plannedBuffered ? early >= 2 && early <= 9 : Math.Abs(plannedFrame - (absFrame - ButtonLead + State.RevDelay)) <= 1);
+        bool measuring = State.ExpLeads != null && testRuns >= 2;   // measurement runs: keep what the first two runs learned
+        if (!onTime && !measuring) {
             // Learn only from episodes we did not time ourselves: a move that starts exactly on T makes the
             // hit counter clear one frame later than usual, which would spoil the measurement.
             foreach (long[] e in entered) {
-                uint r = (uint)e[0]; int frames = (int)(absFrame - e[1]); int[] known;
-                if (learned.TryGetValue(r, out known) && known[0] == frames) known[1]++;
-                else learned[r] = new int[] { frames, 1 };
+                ulong key = Key(p2Buf[Addr.CharId], (uint)e[2], (uint)e[0]); int frames = (int)(absFrame - e[1]); int old;
+                if (frames <= 0 || frames > 600) continue;
+                if (!learned.TryGetValue(key, out old) || old != frames) { learned[key] = frames; learnedDirty = true; }
             }
         }
         if (act != 0 && !State.Recording) {
             if (onTime) State.RevInfo = "REV on time";
+            else if (measuring) State.RevInfo = "measuring lead=" + State.CurLead + " gap=" + State.CurGap;
             else {
                 // nothing was planned, or the prediction was off: drop it and act right now
                 if (!ScriptRunning) script = null;
                 pendingPlay = -1;
-                Schedule(act, absFrame + 1 + State.RevDelay, facing);
+                Schedule(act, absFrame + 1, false, facing);
                 State.RevInfo = "REV late (learning timing)";
             }
         }
@@ -405,6 +479,7 @@ static class InputWorker {
     // Drives 1P by itself (walk in, then a sweep or a standing C), so the reversal settings can be
     // checked without anyone at the controls. Writes one line per frame to selftest.log.
     const uint IdleRoutine = 0x103965;
+    static byte[] testP1Seq;
     static int testPhase, testCount, testRuns; static long testLastMs; static readonly Stopwatch testClock = Stopwatch.StartNew();
     static readonly List<string> testLog = new List<string>();
     static void TestStep() {
@@ -415,30 +490,46 @@ static class InputWorker {
         switch (testPhase) {
             case 0: if (r1 == IdleRoutine && (r2 == IdleRoutine || r2 == 0x10399F) && !busy) { if (++testCount >= 40) { testPhase = 1; testCount = 0; } } else testCount = 0; break;
             case 1: if (Math.Abs(x1 - x2) <= 0x24) { testPhase = 2; testCount = 0; } else o = fwd; break;
-            case 2: if (++testCount >= 20) { testPhase = 3; testCount = 0; testLog.Add("--- run " + (testRuns + 1)); } break;
+            case 2:
+                if (++testCount >= 20) {
+                    testPhase = 3; testCount = 0;
+                    if (State.ExpLeads != null) {   // two plain runs to learn the timings, then one run per lead/gap pair
+                        int k = testRuns - 2;
+                        State.DownAction = k < 0 ? 0 : 1;
+                        State.CurLead = k < 0 ? -1 : State.ExpLeads[k];
+                        State.CurGap = k < 0 || State.ExpGaps == null ? 0 : State.ExpGaps[Math.Min(k, State.ExpGaps.Length - 1)];
+                        testLog.Add("--- run " + (testRuns + 1) + " lead=" + State.CurLead + " gap=" + State.CurGap);
+                    } else testLog.Add("--- run " + (testRuns + 1));
+                }
+                break;
             case 3:
                 if (State.TestMode == 1) { o = testCount < 6 ? (byte)0x02 : testCount < 9 ? (byte)0x82 : (byte)0x02; if (++testCount >= 15) { testPhase = 4; testCount = 0; } }
+                else if (State.TestMode == 4) {   // 1P performs a preset move (--p1move MOTION BUTTON)
+                    if (testCount == 0) { int bi; testP1Seq = Moves.Build(State.TestP1Motion, State.TestP1Button, p1Buf[Addr.Facing], out bi); }
+                    o = testP1Seq[Math.Min(testCount, testP1Seq.Length - 1)];
+                    if (++testCount >= testP1Seq.Length) { testPhase = 4; testCount = 0; }
+                }
                 else { o = 0x40; if (++testCount >= 3) { testPhase = 4; testCount = 0; } }
                 break;
             case 4:
-                if (++testCount >= 240) {
+                if (++testCount >= 300) {
                     testPhase = 0; testCount = 0;
                     if (++testRuns >= State.TestRuns) {
                         if (State.TestChain) {   // second half: crouch guard + guard cancel C+D against a standing C
                             State.TestChain = false; State.TestMode = 2; testRuns = 0;
                             State.HitAction = 0; State.DownAction = 0; State.Ukemi = false; State.GuardAction = 3; State.Stance = 3; State.StockMax = true;
                             testLog.Add("=== guard cancel part ===");
-                        } else { FlushTestLog(); State.Test = false; State.RevInfo = "SELF TEST DONE"; }
+                        } else { FlushTestLog(); SaveLearned(); State.Test = false; State.RevInfo = "SELF TEST DONE"; }
                     }
                 }
                 break;
         }
         Mem.W8(Addr.TestByte, o);
         long nowMs = testClock.ElapsedMilliseconds; long dt = nowMs - testLastMs; testLastMs = nowMs;
-        if (testPhase >= 3 && testCount < 150)
-            testLog.Add(string.Format("dt={11} x1={12:x} x2={13:x} p1rt={14:x6} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10}",
+        if (testPhase >= 3 && testCount < 260)
+            testLog.Add(string.Format("dt={11} ch={15:x2} x1={12:x} x2={13:x} p1rt={14:x6} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10}",
                 absFrame, r2, p2Buf[Addr.HitsTaken], p2Buf[Addr.StunState], p2Buf[Addr.Status], Mem.U8(Addr.P2Input), BitConverter.ToUInt16(p2Buf, Addr.PosY),
-                p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt, x1, x2, r1));
+                p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt, x1, x2, r1, p2Buf[Addr.CharId]));
     }
     public static void FlushTestLog() {
         try { File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.log"), testLog.ToArray()); } catch { }
@@ -451,7 +542,7 @@ static class InputWorker {
             if (!Mem.Alive) { Thread.Sleep(50); continue; }
             if (!State.InFight) {   // menus, intros, win poses: hand the pads back
                 State.Playing = false; State.Recording = false;
-                script = null; pendingPlay = -1; busy = false; first = true;
+                script = null; pendingPlay = -1; busy = false; first = true; SaveLearned();
                 InputSource.Restore(); Thread.Sleep(20); continue;
             }
             ushort frame = Mem.U16(Addr.FrameCounter);
@@ -472,8 +563,18 @@ static class InputWorker {
                 }
             }
             bool rec = State.Recording, play = State.Playing; int stance = State.Stance;
-            // charge moves: hold the charge direction for as long as 2P cannot act and a preset move is due
-            byte hold = busy && !rec && EndAction() == 1 ? Moves.HoldInput(State.MoveMotion, facingNow) : (byte)0;
+            // Charge moves. Holding "back" all the time would make 2P guard everything, so:
+            //   [2]8  holds plain "down" all the time (a crouching 2P can still be hit, and the charge is always ready)
+            //   [4]6  holds "back" while 2P cannot act, and all the time only when the dummy is set to crouch guard
+            // The held direction is merged with whatever the dummy stance wants.
+            bool moveArmed = State.HitAction == 1 || State.DownAction == 1 || State.GuardAction == 1;
+            byte hold = 0;
+            if (moveArmed && !rec && stance != 4) {
+                char h = Moves.HoldDir(State.MoveMotion);
+                byte back = facingNow == 1 ? (byte)0x04 : (byte)0x08;
+                if (h == '2') hold = 0x02;
+                else if (h == '4' && (busy || stance == 3)) hold = back;
+            }
             bool ukemi = State.Ukemi && Falling && !rec;
             bool scripted = script != null || pendingPlay >= 0 || hold != 0 || ukemi;
 
@@ -502,9 +603,7 @@ static class InputWorker {
                 } else if (ScriptRunning) {
                     Mem.W8(Addr.OverrideByte, script[absFrame + 1 - scriptStart]);
                 } else if (ukemi) {
-                    Mem.W8(Addr.OverrideByte, (absFrame & 1) == 0 ? (byte)0x30 : hold);   // tap A+B every other frame
-                } else if (hold != 0 && !play) {
-                    Mem.W8(Addr.OverrideByte, hold);
+                    Mem.W8(Addr.OverrideByte, (absFrame & 1) == 0 ? (byte)(0x30 | hold) : hold);   // tap A+B every other frame, never letting go of a charge
                 } else if (play) {
                     byte v = 0;
                     if (State.DelayLeft > 0) State.DelayLeft--;   // random start delay: stay neutral
@@ -530,14 +629,44 @@ static class InputWorker {
                         if ((Mem.U8(Addr.P1Input) & 0xF0) != 0 || OpponentThreat()) guardFrames = 60;
                         else if (guardFrames > 0) guardFrames--;
                     } else guardFrames = 0;
-                    Mem.W8(Addr.OverrideByte, StanceInput(stance, facing, guardFrames > 0));
-                } else Mem.W8(Addr.OverrideByte, 0);   // nothing to feed: neutral (never leave the last scripted input behind)
+                    Mem.W8(Addr.OverrideByte, (byte)(StanceInput(stance, facing, guardFrames > 0) | hold));
+                } else Mem.W8(Addr.OverrideByte, hold);   // nothing else to feed: neutral, or the charge direction (never leave a scripted input behind)
             }
             // tight polling while frame accuracy matters, otherwise sleep
             bool armed = State.HitAction != 0 || State.DownAction != 0 || State.GuardAction != 0 || State.Ukemi || State.Test;
             if (rec || play || scripted || busy || armed) Thread.SpinWait(2000); else Thread.Sleep(1);
         }
     }
+}
+
+// Frames from the start of the get-up routine (or of the fall breaker) until the character can act,
+// per character id (the id is the order on the character select screen). Sources:
+//   wake-up:      https://k-c-e.jp/kof98/systemanalyze/frame.html  (face-up and face-down knockdowns)
+//   fall breaker: https://kofplayers.hatenablog.jp/entry/2016/07/18/225537
+// Checked against this game for Yuri (wake-up), Mai and Iori (both): the numbers match frame for frame.
+// The id order was confirmed for Kyo, Yuri, Mai and Iori only.
+static class CharData {
+    public static readonly string[] Names = {
+        "Kyo", "Benimaru", "Daimon", "Terry", "Andy", "Joe", "Ryo", "Robert", "Yuri", "Leona", "Ralf", "Clark",
+        "Athena", "Kensou", "Chin", "Chizuru", "Mai", "King", "Kim", "Chang", "Choi", "Yashiro", "Shermie", "Chris",
+        "Yamazaki", "Mary", "Billy", "Iori", "Mature", "Vice", "Heidern", "Takuma", "Saisyu", "Heavy D!", "Lucky", "Brian",
+        "Rugal", "Shingo" };
+    public static readonly int[] WakeFaceUp = {
+        26, 26, 25, 25, 30, 20, 21, 20, 16, 27, 21, 21,
+        21, 25, 29, 29, 21, 26, 21, 31, 26, 24, 31, 29,
+        19, 21, 31, 28, 21, 26, 29, 23, 25, 30, 31, 25,
+        21, 26 };
+    public static readonly int[] WakeFaceDown = {
+        32, 45, 44, 40, 40, 35, 35, 35, 33, 45, 34, 30,
+        34, 38, 42, 48, 32, 38, 48, 45, 39, 37, 39, 34,
+        32, 34, 33, 34, 38, 38, 46, 37, 44, 43, 44, 38,
+        34, 32 };
+    public static readonly int[] FallBreaker = {
+        23, 27, 26, 28, 29, 25, 26, 27, 23, 24, 24, 24,
+        33, 28, 24, 27, 20, 25, 28, 24, 30, 27, 22, 20,
+        27, 31, 25, 24, 24, 24, 28, 26, 28, 23, 27, 23,
+        25, 23 };
+    public static string Name(int id) { return id >= 0 && id < Names.Length ? Names[id] : "id " + id.ToString("X2"); }
 }
 
 // Preset moves: a motion in numpad notation (6 = towards the opponent) plus buttons.
@@ -551,7 +680,7 @@ static class Moves {
         new Entry("623", "623", '\0', 0), new Entry("421", "421", '\0', 0), new Entry("236", "236", '\0', 0), new Entry("214", "214", '\0', 0),
         new Entry("41236", "41236", '\0', 0), new Entry("63214", "63214", '\0', 0),
         new Entry("236236", "236236", '\0', 0), new Entry("214214", "214214", '\0', 0), new Entry("2363214", "2363214", '\0', 0), new Entry("2141236", "2141236", '\0', 0),
-        new Entry("[4]6 (charge back)", "6", '4', 0), new Entry("[2]8 (charge down)", "8", '1', 0),
+        new Entry("[4]6 (charge back)", "6", '4', 0), new Entry("[2]8 (charge down)", "8", '2', 0),
         new Entry("ROLL FORWARD (A+B)", "", '\0', 0x30), new Entry("ROLL BACK (4+A+B)", "4", '\0', 0x30),
     };
     public static readonly string[] Motions = Array.ConvertAll(entries, delegate(Entry e) { return e.Name; });
@@ -560,9 +689,8 @@ static class Moves {
     static Entry Get(int motion) { return entries[motion < 0 || motion >= entries.Length ? 0 : motion]; }
     public static bool FixesButton(int motion) { return Get(motion).Fixed != 0; }
 
-    // Charge moves: the direction 2P holds while it cannot act yet (0 = not a charge move).
-    // "[2]8" holds down-back so that a guarding dummy keeps guarding while it charges.
-    public static byte HoldInput(int motion, byte facing) { char h = Get(motion).Hold; return h == '\0' ? (byte)0 : Dir(h, facing); }
+    // Charge moves: the direction to charge, '4' (back) or '2' (down); '\0' for everything else.
+    public static char HoldDir(int motion) { return Get(motion).Hold; }
 
     static byte Dir(char d, byte facing) {
         byte fwd = facing == 1 ? (byte)0x08 : (byte)0x04, back = facing == 1 ? (byte)0x04 : (byte)0x08;
@@ -582,7 +710,7 @@ static class Moves {
     // the third frame is slack in case one write reaches the game a frame late. The last direction is
     // held two frames on its own and then three frames together with the button.
     // buttonIndex = index of the first frame that carries the button.
-    public static byte[] Build(int motion, int button, byte facing, out int buttonIndex) {
+    public static byte[] Build(int motion, int button, byte facing, out int buttonIndex, int gap = 0, int hold = 3) {
         Entry en = Get(motion); string m = en.Motion;
         byte btn = en.Fixed != 0 ? en.Fixed : buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button];
         List<byte> seq = new List<byte>(); byte lastDir = 0;
@@ -590,8 +718,9 @@ static class Moves {
             lastDir = Dir(m[i], facing);
             seq.Add(lastDir); seq.Add(lastDir); if (i < m.Length - 1) seq.Add(lastDir);
         }
+        for (int i = 0; i < gap; i++) seq.Add(0);   // (measurements only) let go of the stick before the button
         buttonIndex = seq.Count;
-        for (int i = 0; i < 3; i++) seq.Add((byte)(lastDir | btn));
+        for (int i = 0; i < hold; i++) seq.Add((byte)((gap > 0 ? 0 : lastDir) | btn));
         return seq.ToArray();
     }
 }
@@ -1035,6 +1164,7 @@ class Overlay : Form {
             return;
         }
         InputSource.Init();
+        InputWorker.LoadLearned();
         // optional presets, mainly for the self test:  --down N --hit N --ukemi --guard N --motion N --button N --delay N --stance N --stock --test MODE RUNS
         string[] argv = Environment.GetCommandLineArgs();
         for (int i = 1; i < argv.Length; i++) {
@@ -1043,6 +1173,9 @@ class Overlay : Form {
                 case "--wake": case "--down": State.DownAction = next(); i++; break;
                 case "--hit": State.HitAction = next(); i++; break;
                 case "--ukemi": State.Ukemi = true; break;
+                case "--p1move": State.TestP1Motion = next(); i++; State.TestP1Button = next(); i++; break;
+                case "--exp-lead": if (i + 1 < argv.Length) { State.ExpLeads = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
+                case "--exp-gap": if (i + 1 < argv.Length) { State.ExpGaps = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
                 case "--guard": State.GuardAction = next(); i++; break;
                 case "--motion": State.MoveMotion = next(); i++; break;
                 case "--button": State.MoveButton = next(); i++; break;
@@ -1053,11 +1186,13 @@ class Overlay : Form {
                 case "--test": State.TestMode = next(); i++; if (State.TestMode == 3) { State.TestMode = 1; State.TestChain = true; } State.TestRuns = Math.Max(1, next()); i++; State.Test = true; break;
             }
         }
+        if (State.ExpLeads != null) State.TestRuns = 2 + State.ExpLeads.Length;
         Thread worker = new Thread(InputWorker.Run); worker.IsBackground = true; worker.Priority = ThreadPriority.AboveNormal; worker.Start();
         Application.EnableVisualStyles();
         Application.Run(new Overlay());
         State.Running = false; worker.Join(1000);
         if (State.Test) InputWorker.FlushTestLog();
+        InputWorker.SaveLearned();
         InputSource.Restore(); Mem.Detach();
     }
 }
