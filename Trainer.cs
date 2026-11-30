@@ -39,9 +39,13 @@ static class Addr {
     public const int ZeroByte = 0x1AADF08;     // stays 0: "no input"
     public const int FrameCounter = 0x19F3F5C; // 16bit, +1 per frame
     public const int Timer = 0x19F1128;        // round timer, BCD seconds
+    public const int CameraX = 0x19F15C6;      // 16bit; follows the players by itself, 8px per frame
+    public const int PosX = 0x18;              // in a player struct: 32bit fixed point, integer part in the high word
     // offsets inside an object
     public const int ScreenX = 0x24, PosY = 0x26, Facing = 0x38, Status = 0x7C;
     public const int Health = 0x138, HitsTaken = 0x1B0, PushBox = 0xA4;
+    public const int Stocks = 0x1E3;           // power stocks (ADVANCED gauge); the gauge itself is the byte at 0xE9, full at 0x80
+    public const byte MaxStocks = 3;
     public const int StunState = 0x7E;        // 0 free, 1 guarding, 2 hitstun
     public const int BlockFlag = 0x179;       // 1 after an attack was blocked, until recovery
     public const byte MaxHealth = 0x67;
@@ -87,6 +91,8 @@ static class Mem {
         one[0] = v; IntPtr wr;
         WriteProcessMemory(handle, new IntPtr(baseAddr + rva), one, new IntPtr(1), out wr);
     }
+    public static void W16(int rva, ushort v) { IntPtr wr; WriteProcessMemory(handle, new IntPtr(baseAddr + rva), BitConverter.GetBytes(v), new IntPtr(2), out wr); }
+    public static void W32(int rva, int v) { IntPtr wr; WriteProcessMemory(handle, new IntPtr(baseAddr + rva), BitConverter.GetBytes(v), new IntPtr(4), out wr); }
     // Rewrites 4 bytes of code while the game is suspended, so it can never execute a half-written instruction.
     public static bool PatchCode(int rva, byte[] four) {
         IntPtr addr = new IntPtr(baseAddr + rva); IntPtr wr; uint old, dummy; bool ok = false;
@@ -158,6 +164,7 @@ static class State {
     public static volatile bool ShowBoxes = true;
     public static volatile bool RefillHealth = true;
     public static volatile bool FreezeTimer = true;
+    public static volatile bool StockMax;          // keep both players' power stocks full
     public static volatile int Stance;             // 0 none, 1 crouch, 2 stand guard, 3 crouch guard, 4 jump
     public static volatile bool Recording;
     public static volatile bool Playing;
@@ -176,11 +183,14 @@ static class State {
     public static volatile int MaxDelay;    // playback starts after a random 0..MaxDelay frames
     public static volatile int DelayLeft;
     public static volatile int Reversal;    // bit0: play when 2P leaves hitstun, bit1: when 2P leaves blockstun
-    public static readonly string[] ReversalNames = { "OFF", "AFTER HIT", "AFTER GUARD", "AFTER HIT+GUARD" };
+    public static readonly string[] ReversalNames = { "OFF", "AFTER HIT/WAKEUP", "AFTER GUARD", "AFTER HIT/WAKEUP+GUARD" };
     static readonly Random rng = new Random();
 
     // Input history (run-length: input byte, frames held), newest last. [0] = 1P, [1] = 2P.
     public static volatile bool ShowHistory = true;
+
+    // Position reset: world X of both players plus the camera X. Start = captured when a round begins.
+    public static int[] StartPos, SavedPos;
     public static readonly object HistLock = new object();
     public static readonly List<int[]>[] History = { new List<int[]>(), new List<int[]>() };
 
@@ -274,19 +284,25 @@ static class InputWorker {
         }
     }
 
-    // 2P's stun state byte: 0 = free, 1 = guarding (from guard pose until blockstun ends), 2 = hitstun.
+    // 2P's stun state byte: 0 = free, 1 = guarding (from guard pose until blockstun ends), 2 = hitstun
+    // (it stays 0 through a knockdown, which is why hits use the hits-taken counter instead).
     // BlockFlag is 1 only once an attack has actually been blocked, which tells a real block
     // apart from a guard pose against a whiffed attack.
-    static int prevStun; static bool blocked;
+    static int prevStun, prevHits; static bool blocked;
     static void DetectReversal() {
         int stun = Mem.U8(Addr.P2 + Addr.StunState);
+        int hits = Mem.U8(Addr.P2 + Addr.HitsTaken);
         if (stun == 1 && Mem.U8(Addr.P2 + Addr.BlockFlag) == 1) blocked = true;
-        if (stun == 0 && prevStun != 0 && !State.Recording && !State.Playing) {
+        // The hits-taken counter drops to 0 when a hit sequence is over: at the end of hitstun, and for
+        // a knockdown on the last frame of getting up, so this also gives wake-up reversals.
+        bool hitOver = prevHits != 0 && hits == 0;
+        bool guardOver = prevStun == 1 && stun == 0 && blocked;
+        if ((hitOver || guardOver) && !State.Recording && !State.Playing) {
             int mode = State.Reversal;
-            if ((prevStun == 2 && (mode & 1) != 0) || (prevStun == 1 && blocked && (mode & 2) != 0)) State.StartPlayback();
+            if ((hitOver && (mode & 1) != 0) || (guardOver && (mode & 2) != 0)) State.StartPlayback();
         }
         if (stun != 1) blocked = false;
-        prevStun = stun;
+        prevStun = stun; prevHits = hits;
     }
 
     static int guardFrames;
@@ -350,10 +366,10 @@ static class InputWorker {
                     Mem.W8(Addr.OverrideByte, v);
                 } else if (stance != 0) {
                     // Guard: react to 1P pressing a button (so "back" is already held when the attack
-                    // starts) as well as to visible attack/guard boxes, and keep holding for a while
+                    // starts) as well as to visible attack/guard boxes, and keep holding for about a second
                     // afterwards. Holding steadily avoids back-neutral-back, which the game reads as a backstep.
                     if (stance == 2 || stance == 3) {
-                        if ((Mem.U8(Addr.P1Input) & 0xF0) != 0 || OpponentThreat()) guardFrames = 40;
+                        if ((Mem.U8(Addr.P1Input) & 0xF0) != 0 || OpponentThreat()) guardFrames = 60;
                         else if (guardFrames > 0) guardFrames--;
                     } else guardFrames = 0;
                     Mem.W8(Addr.OverrideByte, StanceInput(stance, facing, guardFrames > 0));
@@ -441,13 +457,19 @@ class Overlay : Form {
 
         bool ok = Mem.Read(Addr.P1, p1, 0x200) && Mem.Read(Addr.P2, p2, 0x200) && Mem.Read(Addr.ObjPool, pool, pool.Length);
         byte push1 = p1[Addr.PushBox], push2 = p2[Addr.PushBox];
+        bool wasInFight = State.InFight;
         State.InFight = ok && push1 != 0xFF && push2 != 0xFF && push1 != 0 && push2 != 0;
+        if (State.InFight && !wasInFight) State.StartPos = CurrentPositions();
 
         gameFocused = GetForegroundWindow() == hwnd;
         if (gameFocused) HandleKeys(cw, ch);
         if (State.InFight) {
             if (State.RefillHealth) Refill();
             if (State.FreezeTimer && Mem.U8(Addr.Timer) < 0x60) Mem.W8(Addr.Timer, 0x60);
+            if (State.StockMax) {
+                if (p1[Addr.Stocks] < Addr.MaxStocks) Mem.W8(Addr.P1 + Addr.Stocks, Addr.MaxStocks);
+                if (p2[Addr.Stocks] < Addr.MaxStocks) Mem.W8(Addr.P2 + Addr.Stocks, Addr.MaxStocks);
+            }
         }
         if (messageFrames > 0) messageFrames--;
         Invalidate();
@@ -458,12 +480,13 @@ class Overlay : Form {
         // read every key each tick so edge detection stays correct whichever modifier is held
         bool f1 = Pressed(Keys.F1), f2 = Pressed(Keys.F2), f3 = Pressed(Keys.F3), f4 = Pressed(Keys.F4);
         bool f5 = Pressed(Keys.F5), f6 = Pressed(Keys.F6), f7 = Pressed(Keys.F7), f12 = Pressed(Keys.F12), f9 = Pressed(Keys.F9);
-        bool keyS = Pressed(Keys.S), keyL = Pressed(Keys.L);
+        bool keyS = Pressed(Keys.S), keyL = Pressed(Keys.L), keyP = Pressed(Keys.P), f8 = Pressed(Keys.F8);
         bool[] digit = new bool[State.SlotCount];
         for (int i = 0; i < State.SlotCount; i++) digit[i] = Pressed(Keys.D1 + i);
 
         if (shift && !ctrl) {   // Shift + F-key: secondary toggles
             if (f1) { State.ShowHistory = !State.ShowHistory; Say("INPUT HISTORY " + (State.ShowHistory ? "ON" : "OFF")); }
+            if (f2) { State.StockMax = !State.StockMax; Say("POWER STOCK MAX " + (State.StockMax ? "ON" : "OFF")); }
             if (f6) { State.RandomSlot = !State.RandomSlot; Say("RANDOM SLOT " + (State.RandomSlot ? "ON" : "OFF")); }
             if (f7) {
                 int[] steps = { 0, 15, 30, 60 }; int i = Array.IndexOf(steps, State.MaxDelay);
@@ -490,6 +513,10 @@ class Overlay : Form {
                 }
             }
             if (f7) { State.Loop = !State.Loop; Say("LOOP " + (State.Loop ? "ON" : "OFF")); }
+            if (f8) {
+                int[] pos = State.SavedPos ?? State.StartPos;
+                if (State.InFight && pos != null) { RestorePositions(pos); Say(State.SavedPos != null ? "POSITION: SAVED" : "POSITION: ROUND START"); }
+            }
             if (f12) { State.Running = false; Close(); return; }
             if (f9) { State.Reversal = (State.Reversal + 1) % State.ReversalNames.Length; Say("REVERSAL " + State.ReversalNames[State.Reversal]); }
         } else {   // Ctrl: slots and files
@@ -497,6 +524,7 @@ class Overlay : Form {
                 if (!digit[i] || State.Recording) continue;
                 State.Slot = i; Say("SLOT " + (i + 1) + " (" + State.SlotInput[i].Count + "f)");
             }
+            if (keyP && State.InFight) { State.SavedPos = CurrentPositions(); Say("POSITION SAVED (F8 returns here)"); }
             if (keyS) Say(SaveSlots() ? "SAVED recordings.txt" : "SAVE FAILED");
             if (keyL) Say(LoadSlots() ? "LOADED recordings.txt" : "LOAD FAILED (no recordings.txt?)");
         }
@@ -527,6 +555,17 @@ class Overlay : Form {
             List<byte> i2 = input.GetRange(first, len), f2 = facing.GetRange(first, len);
             input.Clear(); input.AddRange(i2); facing.Clear(); facing.AddRange(f2);
         }
+    }
+
+    int[] CurrentPositions() {
+        return new int[] { BitConverter.ToInt16(p1, Addr.PosX + 2), BitConverter.ToInt16(p2, Addr.PosX + 2), Mem.U16(Addr.CameraX) };
+    }
+    // Writes both players' X (fraction cleared) and the camera. Positions outside the camera's view
+    // would be clamped to the screen edge by the game, hence the camera is moved together with them.
+    void RestorePositions(int[] pos) {
+        Mem.W16(Addr.CameraX, (ushort)pos[2]);
+        Mem.W32(Addr.P1 + Addr.PosX, pos[0] << 16);
+        Mem.W32(Addr.P2 + Addr.PosX, pos[1] << 16);
     }
 
     // recordings.txt next to the exe: one line per slot, "<input bytes as hex>;<facing bytes as hex>"
@@ -682,9 +721,9 @@ class Overlay : Form {
         string mode = State.Recording ? "REC S" + (State.Slot + 1) + " " + State.SlotInput[State.Slot].Count + "f"
                     : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
                     : "DUMMY " + State.StanceNames[State.Stance];
-        string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
+        string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.StockMax ? " PWR" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
                     + (State.Reversal != 0 ? " REV:" + State.ReversalNames[State.Reversal] : "");
-        string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F9 reversal F12 quit";
+        string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 reversal F12 quit";
         if (State.InFight && State.ShowHistory) DrawHistory(g);
         Label(g, line, 6, Height - 22, State.Recording ? Brushes.Red : Brushes.Lime);
         if (messageFrames > 0) Label(g, message, 6, Height - 42, Brushes.Yellow);
