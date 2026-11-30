@@ -36,6 +36,12 @@ Steam版『THE KING OF FIGHTERS '98 ULTIMATE MATCH FINAL EDITION』の**ネオ�
 
 **操作方法は [Manual.md](Manual.md) にまとめています。**
 
+## ダウンロード
+
+ビルド済みの実行ファイルは [Releases](https://github.com/soudai/kof98-steam-training-tool/releases) から入手できます。zip を展開し、ゲームを起動してから `Kof98Trainer.exe` を実行してください。
+
+リリースは、`v` で始まるタグ（例：`v0.0.1`）を push すると GitHub Actions が Windows 上でビルドして作成します。
+
 ## ビルドと起動
 
 ```powershell
