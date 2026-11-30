@@ -321,7 +321,10 @@ static class InputWorker {
     static bool Known(int ch, uint prev, uint routine, out int frames) {
         if (learned.TryGetValue(Key(ch, prev, routine), out frames)) return true;
         if (ch >= 0 && ch < CharData.Names.Length) {
-            if (routine == GetUpRoutine) { frames = CharData.WakeFaceUp[ch]; return true; }
+            // face down: the table counts from lying down, and the get-up routine that follows is shorter
+            // than after a face-up knockdown, so the face-up table must not be used for it
+            if (routine == FaceDownLying) { frames = CharData.WakeFaceDown[ch]; return true; }
+            if (routine == GetUpRoutine && prev != FaceDownLying) { frames = CharData.WakeFaceUp[ch]; return true; }
             if (routine == FallBreakRoutine) { frames = CharData.FallBreaker[ch]; return true; }
         }
         frames = 0; return false;
@@ -351,10 +354,14 @@ static class InputWorker {
     static bool busy, sawHit, sawBlock, predicted, down; static uint lastRoutine; static long busySince;
     // Routine ids of a knockdown, common to all characters seen. There are several ways down (sweep 0x10064B..,
     // launch 0x100612.., blow-away 0x10069B..); all of them lie between 0x100610 and 0x1006C6, except that the
-    // blockstun routines 0x100684..0x10068C sit in the middle. All end in the get-up routine.
-    const uint GetUpRoutine = 0x101277, GetUpLast = 0x1006C6;
-    static bool IsKnockdown(uint r) { return r == GetUpRoutine || (r >= 0x100610 && r <= GetUpLast && !(r >= 0x100680 && r <= 0x100690)); }
-    static bool Falling { get { return busy && sawHit && down && lastRoutine != GetUpRoutine && lastRoutine != GetUpLast; } }
+    // blockstun routines 0x100684..0x10068C sit in the middle. Being thrown onto the face (Daimon's command throw)
+    // runs 0x1015C9..0x1015D2 and then lies face down in 0x1015CC. All end in the get-up routine.
+    const uint GetUpRoutine = 0x101277, GetUpLast = 0x1006C6, FaceDownLying = 0x1015CC;
+    static bool IsKnockdown(uint r) {
+        return r == GetUpRoutine || (r >= 0x100610 && r <= GetUpLast && !(r >= 0x100680 && r <= 0x100690)) || (r >= 0x1015C0 && r <= 0x1015DF);
+    }
+    // falling from a hit (not a throw sequence, which cannot be broken anyway)
+    static bool Falling { get { return busy && sawHit && down && lastRoutine < 0x101000 && lastRoutine != GetUpLast; } }
 
     static byte[] script;                       // scripted input, one byte per frame
     static long scriptStart;                    // frame on which script[0] is read by the game
@@ -409,7 +416,8 @@ static class InputWorker {
         // 2P is free again, but it is also 1 in a guard pose, at the start of a jump and during a fall breaker,
         // so on its own it does not mean "guarding". (The flag at +0x179 is not set for every character.)
         bool blockRoutine = routine >= 0x100684 && routine <= 0x10068C;
-        bool hitNow = p2Buf[Addr.HitsTaken] > 0;
+        // a throw does not raise the hit counter, so being in a knockdown routine counts as "hit" too
+        bool hitNow = p2Buf[Addr.HitsTaken] > 0 || IsKnockdown(routine);
         bool guardNow = p2Buf[Addr.StunState] == 1 && (blockRoutine || (busy && sawBlock));
         if (!busy) {
             if (!hitNow && !guardNow) return;
