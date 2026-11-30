@@ -753,8 +753,11 @@ class Overlay : Form {
     // made the rows overlap on scaled displays and in small windows.)
     Font font = new Font("Consolas", 15f, FontStyle.Bold, GraphicsUnit.Pixel);
     float lh = 19f, chw = 8.3f;   // line height and approximate character width of the current font
+    float lineScale { get { return Math.Max(1f, scaleY / 3f); } }   // box outlines keep their weight relative to the picture (1 at about 670px high)
     void FitFont(int clientHeight) {
-        float px = Math.Max(10f, Math.Min(22f, clientHeight / 42f));
+        // always the same share of the game picture, whatever the resolution (no upper limit: on a 4K
+        // screen a capped font left the menu a small box in the middle)
+        float px = Math.Max(10f, clientHeight / 42f);
         if (Math.Abs(px - font.Size) < 0.25f) return;
         font.Dispose();
         font = new Font("Consolas", px, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -966,10 +969,10 @@ class Overlay : Form {
     void DrawMenu(Graphics g) {
         if (menu == null) BuildMenu();
         // sized from the font; rows are squeezed if the window is too low to hold them all
-        float w = Math.Min(Width - 8, chw * 58), head = lh * 1.5f, foot = lh * 1.4f;
-        float rowH = Math.Min(lh, (Height - 8 - head - foot) / menu.Count);
+        float w = Math.Min(lastCw - 8, chw * 58), head = lh * 1.5f, foot = lh * 1.4f;
+        float rowH = Math.Min(lh, (lastCh - 8 - head - foot) / menu.Count);
         float hgt = menu.Count * rowH + head + foot;
-        float x = (Width - w) / 2f, y = Math.Max(4, (Height - hgt) / 2f);
+        float x = (lastCw - w) / 2f, y = Math.Max(4, (lastCh - hgt) / 2f);
         using (SolidBrush back = new SolidBrush(Color.FromArgb(16, 20, 32))) g.FillRectangle(back, x, y, w, hgt);
         using (Pen border = new Pen(Color.Silver, 1f)) g.DrawRectangle(border, x, y, w, hgt);
         g.DrawString("TRAINING MENU", font, Brushes.White, x + chw, y + lh * 0.2f);
@@ -1132,11 +1135,12 @@ class Overlay : Form {
             }
             float cx = sx + vx * flip, cy = sy + vy;
             RectangleF r = new RectangleF(offX + (cx - rx) * scaleX, offY + (cy - ry) * scaleY, rx * 2 * scaleX, ry * 2 * scaleY);
-            using (Pen pen = new Pen(ColorOf(kind), kind == BoxKind.Push ? 1f : 2f)) g.DrawRectangle(pen, r.X, r.Y, r.Width, r.Height);
+            using (Pen pen = new Pen(ColorOf(kind), (kind == BoxKind.Push ? 1f : 2f) * lineScale)) g.DrawRectangle(pen, r.X, r.Y, r.Width, r.Height);
         }
         if (!projectile) {   // axis cross
             float ax = offX + sx * scaleX, ay = offY + sy * scaleY;
-            g.DrawLine(Pens.White, ax - 8, ay, ax + 8, ay); g.DrawLine(Pens.White, ax, ay - 8, ax, ay + 8);
+            float arm = 8 * lineScale;
+            using (Pen axis = new Pen(Color.White, lineScale)) { g.DrawLine(axis, ax - arm, ay, ax + arm, ay); g.DrawLine(axis, ax, ay - arm, ax, ay + arm); }
         }
     }
     void Label(Graphics g, string s, float x, float y, Brush brush) {
@@ -1168,13 +1172,13 @@ class Overlay : Form {
                     + (State.HitAction != 0 ? " HIT:" + State.ActionNames[State.HitAction] : "") + (State.DownAction != 0 ? " DOWN:" + State.ActionNames[State.DownAction] : "") + (State.Ukemi ? " UKEMI" : "") + (State.GuardAction != 0 ? " GUARD:" + (State.GuardAction >= 3 ? "GC" : State.GuardNames[State.GuardAction].Substring(0, 4)) : "");
         string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit";
         if (State.InFight && State.ShowHistory) DrawHistory(g);
-        Label(g, line, 6, Height - lh - 4, State.Recording ? Brushes.Red : Brushes.Lime);
-        if (messageFrames > 0) Label(g, message, 6, Height - 2 * lh - 6, Brushes.Yellow);
-        else if ((State.HitAction != 0 || State.DownAction != 0 || State.GuardAction != 0 || State.Test) && State.RevInfo != "") Label(g, State.RevInfo, 6, Height - 2 * lh - 6, Brushes.Silver);
+        Label(g, line, 6, lastCh - lh - 4, State.Recording ? Brushes.Red : Brushes.Lime);
+        if (messageFrames > 0) Label(g, message, 6, lastCh - 2 * lh - 6, Brushes.Yellow);
+        else if ((State.HitAction != 0 || State.DownAction != 0 || State.GuardAction != 0 || State.Test) && State.RevInfo != "") Label(g, State.RevInfo, 6, lastCh - 2 * lh - 6, Brushes.Silver);
         if (menuOpen) DrawMenu(g);
         if (Held(Keys.ControlKey)) {
             using (Pen pen = new Pen(Color.Orange, 1f)) g.DrawRectangle(pen, offX, offY, 320 * scaleX - 1, 224 * scaleY - 1);
-            Label(g, string.Format("layout x={0:0} y={1:0} sx={2:0.000} sy={3:0.000}  Ctrl+arrows move, PgUp/PgDn size, Home/End width, 0 reset", offX, offY, scaleX, scaleY), 6, Height - 3 * lh - 8, Brushes.Orange);
+            Label(g, string.Format("layout x={0:0} y={1:0} sx={2:0.000} sy={3:0.000}  Ctrl+arrows move, PgUp/PgDn size, Home/End width, 0 reset", offX, offY, scaleX, scaleY), 6, lastCh - 3 * lh - 8, Brushes.Orange);
         }
     }
 
@@ -1183,7 +1187,8 @@ class Overlay : Form {
     static void Preview(int w, int h, string path) {
         using (Overlay o = new Overlay()) using (Bitmap bmp = new Bitmap(w, h)) using (Graphics g = Graphics.FromImage(bmp)) {
             o.timer.Stop();
-            o.ClientSize = new Size(w, h); o.LoadLayout(w, h); o.FitFont(h);
+            // sizes come from the game window, not from this form (a form cannot be larger than the desktop)
+            o.lastCw = w; o.lastCh = h; o.LoadLayout(w, h); o.FitFont(h);
             g.Clear(Color.FromArgb(40, 60, 90));
             g.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
             lock (State.HistLock) {
