@@ -193,6 +193,7 @@ static class State {
     public static volatile bool Ukemi;       // fall breaker: tap A+B while 2P is falling from a knockdown
     public static volatile bool UkemiRandom; // ... but only on about half of the knockdowns (decided anew for each one)
     public static bool Coin() { return rng.Next(2) == 0; }
+    public static int Roll(int n) { return rng.Next(n); }
     public static volatile int GuardAction;  // 0 off, 1 preset move after blockstun, 2 slot after blockstun, 3..5 guard cancel during blockstun
     // Preset moves: up to MoveSlots of them. Those switched on form the set the reversal picks from at random
     // (a new pick after every reversal). MoveMotion / MoveButton are the pick currently armed.
@@ -640,7 +641,7 @@ static class InputWorker {
         }
         counterForced = !inCombo;
     }
-    static int lastPressed; static bool guardLow;   // random guard: the opponent's buttons last frame, and the current pick
+    static int lastPressed, guardPick;   // random guard: the opponent's buttons last frame, and the current pick
     static bool ukemiNow;   // random fall breaker: whether to break the fall in the episode in progress
     static void Loop() {
         ushort lastFrame = 0; bool first = true; int side = State.DummySide;
@@ -757,11 +758,11 @@ static class InputWorker {
                     if (stance == 2 || stance == 3 || stance == 5) {
                         int pressed = Mem.U8(PlayerInput) & 0xF0; bool newPress = pressed != 0 && lastPressed == 0; lastPressed = pressed;
                         bool threat = pressed != 0 || OpponentThreat();
-                        // random guard: standing or crouching, decided anew for every attack (each new button press)
-                        if (stance == 5 && threat && (newPress || guardFrames == 0)) guardLow = State.Coin();
+                        // random guard: standing, crouching or (one time in five) not at all, decided anew for every attack (each new button press)
+                        if (stance == 5 && threat && (newPress || guardFrames == 0)) guardPick = State.Roll(5);   // 0-1 stand, 2-3 crouch, 4 no guard (1 in 5)
                         if (threat) guardFrames = 60;
                         else if (guardFrames > 0) guardFrames--;
-                        if (stance == 5) eff = guardFrames > 0 && guardLow ? 3 : 2;
+                        if (stance == 5) eff = guardFrames == 0 || guardPick < 2 ? 2 : guardPick < 4 ? 3 : 0;
                     } else guardFrames = 0;
                     Mem.W8(Addr.OverrideByte, (byte)(StanceInput(eff, facing, guardFrames > 0) | hold));
                 } else Mem.W8(Addr.OverrideByte, hold);   // nothing else to feed: neutral, or the charge direction (never leave a scripted input behind)
