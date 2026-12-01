@@ -190,6 +190,8 @@ static class State {
     public static volatile int HitAction;    // when hitstun ends (2P stayed on its feet): 0 off, 1 preset move, 2 slot playback
     public static volatile int DownAction;   // on wake-up after a knockdown (or after a fall breaker): same values
     public static volatile bool Ukemi;       // fall breaker: tap A+B while 2P is falling from a knockdown
+    public static volatile bool UkemiRandom; // ... but only on about half of the knockdowns (decided anew for each one)
+    public static bool Coin() { return rng.Next(2) == 0; }
     public static volatile int GuardAction;  // 0 off, 1 preset move after blockstun, 2 slot after blockstun, 3..5 guard cancel during blockstun
     // Preset moves: up to MoveSlots of them. Those switched on form the set the reversal picks from at random
     // (a new pick after every reversal). MoveMotion / MoveButton are the pick currently armed.
@@ -451,7 +453,7 @@ static class InputWorker {
         bool guardNow = p2Buf[Addr.StunState] == 1 && (blockRoutine || (busy && sawBlock));
         if (!busy) {
             if (!hitNow && !guardNow) return;
-            busy = true; busySince = absFrame; sawHit = false; sawBlock = false; predicted = false; down = false; lastRoutine = 0; entered.Clear();
+            busy = true; busySince = absFrame; ukemiNow = State.Coin(); sawHit = false; sawBlock = false; predicted = false; down = false; lastRoutine = 0; entered.Clear();
         }
         sawHit |= hitNow;
         if (absFrame - busySince > 900) { busy = false; return; }   // safety net: never stay "busy" forever
@@ -585,6 +587,7 @@ static class InputWorker {
     static int DummyRaw { get { return State.DummySide == 1 ? Addr.P2Raw : Addr.P1Prev; } }
 
     static int guardFrames; static byte facingNow;
+    static bool ukemiNow;   // random fall breaker: whether to break the fall in the episode in progress
     static void Loop() {
         ushort lastFrame = 0; bool first = true; int side = State.DummySide;
         while (State.Running) {
@@ -630,7 +633,7 @@ static class InputWorker {
                 if (h == '2') hold = 0x02;
                 else if (h == '4' && (busy || stance == 3)) hold = back;
             }
-            bool ukemi = State.Ukemi && Falling && !rec;
+            bool ukemi = State.Ukemi && (!State.UkemiRandom || ukemiNow) && Falling && !rec;
             bool scripted = script != null || pendingPlay >= 0 || hold != 0 || ukemi;
 
             // who drives what
@@ -1025,7 +1028,8 @@ class Overlay : Form {
             new MenuItem("Move: command", delegate { return Moves.Motions[State.SetMotion[State.MoveSlot]]; }, delegate(int d) { State.SetMotion[State.MoveSlot] = Wrap(State.SetMotion[State.MoveSlot], d, Moves.Motions.Length); State.PickMove(); }) { Arrows = true },
             new MenuItem("Move: button", delegate { return Moves.FixesButton(State.SetMotion[State.MoveSlot]) ? "(set by command)" : Moves.Buttons[State.SetButton[State.MoveSlot]]; }, delegate(int d) { State.SetButton[State.MoveSlot] = Wrap(State.SetButton[State.MoveSlot], d, Moves.Buttons.Length); State.PickMove(); }),
             new MenuItem("Delay (frames)", delegate { return State.RevDelay == 0 ? "0 (fastest)" : "+" + State.RevDelay; }, delegate(int d) { State.RevDelay = Math.Max(0, Math.Min(60, State.RevDelay + d)); }),
-            new MenuItem("Fall breaker (A+B)", delegate { return OnOff(State.Ukemi); }, delegate(int d) { State.Ukemi = !State.Ukemi; }),
+            new MenuItem("Fall breaker (A+B)", delegate { return !State.Ukemi ? "OFF" : State.UkemiRandom ? "RANDOM" : "ON"; }, delegate(int d) {
+                    int m = Wrap((!State.Ukemi ? 0 : State.UkemiRandom ? 2 : 1), d, 3); State.UkemiRandom = m == 2; State.Ukemi = m != 0; }),
             new MenuItem("-- DUMMY / PLAYBACK --", null, null),
             new MenuItem("Dummy side", delegate { return State.DummySide == 1 ? "2P (you play 1P)" : "1P (you play 2P)"; }, delegate(int d) { State.DummySide = 1 - State.DummySide; }),
             new MenuItem("Dummy", delegate { return State.StanceNames[State.Stance]; }, delegate(int d) { State.Stance = Wrap(State.Stance, d, State.StanceNames.Length); }),
@@ -1276,7 +1280,7 @@ class Overlay : Form {
                     : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
                     : "DUMMY(" + (State.DummySide == 1 ? "2P" : "1P") + ") " + State.StanceNames[State.Stance];
         string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.StockMax ? " PWR" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
-                    + (State.HitAction != 0 ? " HIT:" + State.ActionNames[State.HitAction] : "") + (State.DownAction != 0 ? " DOWN:" + State.ActionNames[State.DownAction] : "") + (State.Ukemi ? " UKEMI" : "") + (State.GuardAction != 0 ? " GUARD:" + (State.GuardAction >= 3 ? "GC" : State.GuardNames[State.GuardAction].Substring(0, 4)) : "");
+                    + (State.HitAction != 0 ? " HIT:" + State.ActionNames[State.HitAction] : "") + (State.DownAction != 0 ? " DOWN:" + State.ActionNames[State.DownAction] : "") + (State.Ukemi ? (State.UkemiRandom ? " UKEMI:RND" : " UKEMI") : "") + (State.GuardAction != 0 ? " GUARD:" + (State.GuardAction >= 3 ? "GC" : State.GuardNames[State.GuardAction].Substring(0, 4)) : "");
         string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit";
         if (State.InFight && State.ShowHistory) DrawHistory(g);
         Label(g, line, 6, lastCh - lh - 4, State.Recording ? Brushes.Red : Brushes.Lime);
@@ -1334,6 +1338,7 @@ class Overlay : Form {
                 case "--wake": case "--down": State.DownAction = next(); i++; break;
                 case "--hit": State.HitAction = next(); i++; break;
                 case "--ukemi": State.Ukemi = true; break;
+                case "--ukemi-random": State.Ukemi = true; State.UkemiRandom = true; break;
                 case "--p1move": State.TestP1Motion = next(); i++; State.TestP1Button = next(); i++; break;
                 case "--exp-lead": if (i + 1 < argv.Length) { State.ExpLeads = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
                 case "--exp-gap": if (i + 1 < argv.Length) { State.ExpGaps = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
