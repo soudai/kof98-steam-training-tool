@@ -43,6 +43,41 @@ Steam版『THE KING OF FIGHTERS '98 ULTIMATE MATCH FINAL EDITION』の**ネオ�
 
 リリースは、`v` で始まるタグ（例：`v0.0.1`）を push すると GitHub Actions が Windows 上でビルドして作成します。
 
+### 「WindowsによってPCが保護されました」と出る場合
+
+ブラウザでダウンロードした exe を初めて実行すると、青い画面で「Microsoft Defender SmartScreen は認識されないアプリの起動を停止しました」と表示されます。実行ファイルに署名がないために出る警告で、ウイルスとして検知されたわけではありません。次のどれかで実行できます。
+
+**その場で実行する**
+
+1. 画面の「詳細情報」を押す。
+2. 右下に出る「実行」を押す。
+
+同じ exe では、次回から表示されません。
+
+**展開する前にブロックを解除する**
+
+1. ダウンロードした zip を右クリックして「プロパティ」を開く。
+2. 「全般」タブの下のほうにある「許可する」にチェックを入れて「OK」を押す。
+3. そのあとで zip を展開する。
+
+**PowerShell でダウンロードする**
+
+ブラウザを使わずに入手すると、警告の対象になりません。次の2つを順に実行します。`v0.0.8` の部分（2か所）は、入手したいバージョンに置き換えてください。
+
+```powershell
+Invoke-WebRequest "https://github.com/soudai/kof98-steam-training-tool/releases/download/v0.0.8/kof98-steam-training-tool-v0.0.8-win-x64.zip" -OutFile "$env:USERPROFILE\Downloads\kof98-trainer.zip"
+```
+
+```powershell
+Expand-Archive "$env:USERPROFILE\Downloads\kof98-trainer.zip" -DestinationPath "$env:USERPROFILE\Downloads\kof98-trainer" -Force
+```
+
+この方法は SmartScreen の確認を通らないだけで、安全性を保証するものではありません。配布元を信頼できる場合にだけ使ってください。
+
+自分でビルドした exe（次の節）も、警告の対象になりません。
+
+「詳細情報」を押しても「実行」が出ない場合や、「スマート アプリ コントロールによってブロックされました」と出る場合は、PC の設定で署名のないアプリの実行が禁止されています。このツールには署名がないため、その設定のままでは実行できません。
+
 ## ビルドと起動
 
 ```powershell

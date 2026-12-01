@@ -35,7 +35,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # the notes carry the tag in their download commands
+          (Get-Content .github/release-notes.md -Raw -Encoding utf8).Replace("{{TAG}}", "${{ github.ref_name }}") | Set-Content release-notes.out.md -Encoding utf8
           gh release create "${{ github.ref_name }}" "$env:ZIP" `
             --title "${{ github.ref_name }}" `
-            --notes-file .github/release-notes.md `
+            --notes-file release-notes.out.md `
             --verify-tag
