@@ -223,6 +223,13 @@ static class State {
     // Input history (run-length: input byte, frames held), newest last. [0] = 1P, [1] = 2P.
     public static volatile bool ShowHistory = true;
 
+    // Damage and frame meter (measured by the input thread, drawn by the overlay). -1 = nothing measured yet.
+    public static volatile bool ShowComboDmg = true, ShowLastDmg = true, ShowFrames = true;
+    public static volatile int ComboDmg = -1, LastDmg = -1;
+    public static volatile bool ShowCounterDmg = true, ShowStun = true, ShowCrush = true;
+    public static volatile int CounterDmg = -1, StunHit = -1, StunLeft = -1, CrushHit = -1, CrushLeft = -1;
+    public static volatile string FrameInfo = "";
+
     // Position reset: world X of both players plus the camera X. Start = captured when a round begins.
     public static int[] StartPos, SavedPos;
     public static readonly object HistLock = new object();
@@ -641,7 +648,86 @@ static class InputWorker {
         }
         counterForced = !inCombo;
     }
-    static int lastPressed, guardPick;   // random guard: the opponent's buttons last frame, and the current pick
+    // ---- damage and frame meter -----------------------------------------------------
+    // Damage: drops of the dummy's health. A combo lasts while the dummy is being hit (or is in blockstun), so
+    // the total starts again with the first hit after it has recovered.
+    // Frames, for the player's last attack (measured for Kyo, see README):
+    //   - an attack is running while the action id (+0x72) is 0x50 or more (normals 0x50.., specials 0x80..;
+    //     walking, crouching and jumping stay below 0x20) and the routine is not one of the movement routines
+    //     (0x103960..0x1039AF). It ends when the routine is a movement routine again.
+    //   - startup: frames up to and including the first one with a live attack box, or the first one that touches
+    //   - total: frames of the attack, without the hit stop (both characters sit in 0x1005A5..0x1005AB for 12
+    //     frames after a hit or a block; the first of those is the frame that hit, so 11 are taken off)
+    //   - advantage: the frame the dummy leaves hitstun / blockstun minus the frame the player can move again
+    // Stun and guard crush: two gauges in the player struct that start at 103 and go down. +0x13E drops with every
+    // hit (Kyo close C: 16) and is full again once the dummy has not been hit for 119 frames (countdown at +0x176);
+    // +0x146 drops with every blocked attack (Kyo close A: 3) and is full again after 299 frames (word at +0x178).
+    // Counter damage: the damage of a combo's first hit when the dummy's hurtboxes were of the counter type (3 / 4,
+    // see ForceCounter) on the frame before it was touched.
+    const int StunGauge = 0x13E, CrushGauge = 0x146;
+    static int mStun = -1, mCrush = -1; static bool mCounterBoxes;
+    static int mHp = -1, mCombo, mStop, mStartup, mTotal = -1; static bool mComboOpen;
+    static bool mOn, mTouched, mKd, mWait, mTargetWas; static long mStart, mEnd, mLastFrame, mTargetFree; static string mAdv = "--";
+    static bool Moving(uint r) { return r >= 0x103960 && r < 0x1039B0; }
+    static bool HitStop(uint r) { return r >= 0x1005A0 && r <= 0x1005AF; }
+    static void MeterReset() { mHp = -1; mStun = -1; mCrush = -1; mCounterBoxes = false; mOn = false; mWait = false; mComboOpen = false; mTargetWas = false; }
+    static void Publish() {
+        State.FrameInfo = "STARTUP " + (mStartup > 0 ? mStartup.ToString() : "--") + "  TOTAL " + (mTotal >= 0 ? mTotal.ToString() : "--") + "  ADV " + mAdv;
+    }
+    static void Meter() {
+        if (!Mem.Read(PlayerAddr, p1Buf, 0x200)) return;
+        uint pr = BitConverter.ToUInt32(p1Buf, 0), dr = BitConverter.ToUInt32(p2Buf, 0);
+        bool targetBusy = p2Buf[Addr.HitsTaken] > 0 || IsKnockdown(dr) || (dr >= 0x100684 && dr <= 0x10068C) || HitStop(dr);
+        int hp = p2Buf[Addr.Health];
+        bool logIt = false;
+        if (mHp >= 0 && hp < mHp) {
+            int d = mHp - hp;
+            if (!mComboOpen && mCounterBoxes) State.CounterDmg = d;
+            mCombo = mComboOpen ? mCombo + d : d; mComboOpen = true;
+            State.LastDmg = d; State.ComboDmg = mCombo; logIt = true;
+        } else if (!targetBusy) mComboOpen = false;
+        mHp = hp;
+        if (!targetBusy) {   // what the boxes were before the attack touched (the game relabels them once the dummy is hit)
+            mCounterBoxes = false;
+            for (int k = 0x95; k <= 0x9F; k += 5) if (p2Buf[k] == 3 || p2Buf[k] == 4) mCounterBoxes = true;
+        }
+        int stun = p2Buf[StunGauge], crush = p2Buf[CrushGauge];
+        if (mStun >= 0 && stun < mStun) { State.StunHit = mStun - stun; logIt = true; }
+        if (mCrush >= 0 && crush < mCrush) { State.CrushHit = mCrush - crush; logIt = true; }
+        mStun = stun; mCrush = crush; State.StunLeft = stun; State.CrushLeft = crush;
+        if (logIt && State.Test) testLog.Add("METER f=" + absFrame + " last=" + State.LastDmg + " combo=" + State.ComboDmg + " counter=" + State.CounterDmg + " stun=" + State.StunHit + "/" + stun + " crush=" + State.CrushHit + "/" + crush);
+
+        long dtf = absFrame - mLastFrame; mLastFrame = absFrame;
+        if (mTargetWas && !targetBusy) mTargetFree = absFrame;
+        mTargetWas = targetBusy;
+        bool playerHurt = p1Buf[Addr.HitsTaken] > 0 || p1Buf[0x73] != 0;   // +0x73 is 1 in the hit animations
+        bool changed = false;
+        if (mWait) {   // the attack is over, the dummy is still reeling
+            if (IsKnockdown(dr)) mKd = true;
+            if (!targetBusy) { mWait = false; mAdv = mKd ? "KD" : (absFrame - mEnd).ToString("+0;-0;0"); changed = true; }
+        }
+        if (!mOn) {
+            if (p1Buf[0x72] >= 0x50 && !playerHurt && !Moving(pr) && !HitStop(pr)) {
+                mOn = true; mStart = absFrame; mStop = 0; mStartup = 0; mTotal = -1; mTouched = false; mKd = false; mWait = false; mAdv = "--"; changed = true;
+            }
+        } else if (playerHurt) mOn = false;   // hit out of the attack: nothing to report
+        else if (Moving(pr)) {
+            mOn = false; mEnd = absFrame; mTotal = (int)(absFrame - mStart) - mStop; changed = true;
+            if (mTouched) {
+                if (targetBusy) mWait = true;
+                else mAdv = mKd ? "KD" : (mTargetFree - mEnd).ToString("+0;-0;0");
+            }
+        } else if (pr >= 0x1005A6 && HitStop(pr)) mStop += (int)dtf;
+        if (mOn) {
+            if (targetBusy) mTouched = true;
+            if (IsKnockdown(dr)) mKd = true;
+            int box = p1Buf[0x90];
+            if (mStartup == 0 && (HitStop(pr) || targetBusy || ((p1Buf[Addr.Status] & 1) != 0 && box >= 12 && box <= 55))) { mStartup = (int)(absFrame - mStart) + 1; changed = true; }
+        }
+        if (changed) { Publish(); if (State.Test) testLog.Add("METER f=" + absFrame + " " + State.FrameInfo + " last=" + State.LastDmg + " combo=" + State.ComboDmg); }
+    }
+    static int lastPressed, guardPick;
+   // random guard: the opponent's buttons last frame, and the current pick
     static bool ukemiNow;   // random fall breaker: whether to break the fall in the episode in progress
     static void Loop() {
         ushort lastFrame = 0; bool first = true; int side = State.DummySide;
@@ -649,7 +735,7 @@ static class InputWorker {
             if (!Mem.Alive) { Thread.Sleep(50); continue; }
             if (!State.InFight) {   // menus, intros, win poses: hand the pads back
                 State.Playing = false; State.Recording = false;
-                script = null; pendingPlay = -1; busy = false; first = true; SaveLearned();
+                script = null; pendingPlay = -1; busy = false; first = true; SaveLearned(); MeterReset();
                 InputSource.Restore(); Thread.Sleep(20); continue;
             }
             ushort frame = Mem.U16(Addr.FrameCounter);
@@ -662,6 +748,7 @@ static class InputWorker {
                 facing = facingNow = p2Buf[Addr.Facing];
                 SampleHistory();
                 Track(facing);
+                Meter();
                 if (State.Test) TestStep();
                 if (script != null && absFrame + 1 - scriptStart >= script.Length) { scriptEnd = scriptStart + script.Length; script = null; }
                 if (pendingPlay >= 0 && absFrame + 1 >= pendingPlay) {
@@ -672,7 +759,7 @@ static class InputWorker {
             if (State.DummySide != side) {   // the dummy changed sides: forget everything in flight
                 side = State.DummySide;
                 State.Playing = false; State.Recording = false;
-                script = null; pendingPlay = -1; busy = false; guardFrames = 0;
+                script = null; pendingPlay = -1; busy = false; guardFrames = 0; MeterReset();
                 Mem.W8(Addr.OverrideByte, 0); InputSource.Restore();
             }
             bool rec = State.Recording, play = State.Playing; int stance = State.Stance;
@@ -1133,6 +1220,12 @@ class Overlay : Form {
             new MenuItem("Infinite time", delegate { return OnOff(State.FreezeTimer); }, delegate(int d) { State.FreezeTimer = !State.FreezeTimer; }),
             new MenuItem("-- DISPLAY --", null, null),
             new MenuItem("Hitboxes", delegate { return OnOff(State.ShowBoxes); }, delegate(int d) { State.ShowBoxes = !State.ShowBoxes; }),
+            new MenuItem("Combo damage", delegate { return OnOff(State.ShowComboDmg); }, delegate(int d) { State.ShowComboDmg = !State.ShowComboDmg; }),
+            new MenuItem("Last hit damage", delegate { return OnOff(State.ShowLastDmg); }, delegate(int d) { State.ShowLastDmg = !State.ShowLastDmg; }),
+            new MenuItem("Counter damage", delegate { return OnOff(State.ShowCounterDmg); }, delegate(int d) { State.ShowCounterDmg = !State.ShowCounterDmg; }),
+            new MenuItem("Stun value", delegate { return OnOff(State.ShowStun); }, delegate(int d) { State.ShowStun = !State.ShowStun; }),
+            new MenuItem("Guard crush value", delegate { return OnOff(State.ShowCrush); }, delegate(int d) { State.ShowCrush = !State.ShowCrush; }),
+            new MenuItem("Frame data", delegate { return OnOff(State.ShowFrames); }, delegate(int d) { State.ShowFrames = !State.ShowFrames; }),
             new MenuItem("Input history", delegate { return OnOff(State.ShowHistory); }, delegate(int d) { State.ShowHistory = !State.ShowHistory; }),
         };
         menuRow = 1;
@@ -1269,7 +1362,7 @@ class Overlay : Form {
         }
     }
     void DrawHistory(Graphics g) {
-        float top = offY + 34 * scaleY + 2 * lh + 4;   // below the HP and hit-count lines
+        float top = offY + 34 * scaleY + (2 + GaugeRows) * lh + 4;   // below the HP, gauge and hit-count lines
         // copy under the lock and draw afterwards: the input thread must never wait for a repaint
         List<int[]>[] copy = new List<int[]>[2];
         lock (State.HistLock) { for (int p = 0; p < 2; p++) { copy[p] = new List<int[]>(); foreach (int[] e in State.History[p]) copy[p].Add(new int[] { e[0], e[1] }); } }
@@ -1347,6 +1440,43 @@ class Overlay : Form {
     void Label(Graphics g, string s, float x, float y, Brush brush) {
         g.DrawString(s, font, Brushes.Black, x + 1, y + 1); g.DrawString(s, font, brush, x, y);
     }
+    // Damage and frame data: up to six lines in the middle of the screen, from the row of the HP labels down.
+    // Each one has its own switch in the menu; a line that is off leaves no gap.
+    static string Num(int v) { return v >= 0 ? v.ToString() : "--"; }
+    void DrawMeter(Graphics g, int combo, int last, string frames) { DrawMeter(g, combo, last, frames, State.CounterDmg, State.StunHit, State.StunLeft, State.CrushHit, State.CrushLeft); }
+    void DrawMeter(Graphics g, int combo, int last, string frames, int counter, int stun, int stunLeft, int crush, int crushLeft) {
+        float y = offY + 34 * scaleY;
+        string[] lines = {
+            State.ShowComboDmg ? "COMBO DMG " + Num(combo) : null,
+            State.ShowLastDmg ? "LAST DMG " + Num(last) : null,
+            State.ShowCounterDmg ? "COUNTER DMG " + Num(counter) : null,
+            State.ShowStun ? "STUN DMG " + Num(stun) : null,
+            State.ShowCrush ? "GUARD DMG " + Num(crush) : null,
+            State.ShowFrames ? (frames != "" ? frames : "STARTUP --  TOTAL --  ADV --") : null };
+        foreach (string s in lines) {
+            if (s == null) continue;
+            Label(g, s, offX + 160 * scaleX - s.Length * chw / 2, y, Brushes.Aqua);
+            y += lh;
+        }
+    }
+    // Stun and guard crush of both players, under the HP labels and in the same form: what has built up so far /
+    // the amount at which the character is stunned or the guard breaks. (The game counts both down from 103.)
+    const int StunGauge = 0x13E, CrushGauge = 0x146;
+    static int GaugeRows { get { return (State.ShowStun ? 1 : 0) + (State.ShowCrush ? 1 : 0); } }
+    float DrawGauges(Graphics g, byte[] a, byte[] b, float y) {
+        int max = Addr.MaxHealth;
+        if (State.ShowStun) {
+            Label(g, "STUN " + Math.Max(0, max - a[StunGauge]) + "/" + max, offX + 20 * scaleX, y, Brushes.White);
+            Label(g, "STUN " + Math.Max(0, max - b[StunGauge]) + "/" + max, offX + 250 * scaleX, y, Brushes.White);
+            y += lh;
+        }
+        if (State.ShowCrush) {
+            Label(g, "GUARD " + Math.Max(0, max - a[CrushGauge]) + "/" + max, offX + 20 * scaleX, y, Brushes.White);
+            Label(g, "GUARD " + Math.Max(0, max - b[CrushGauge]) + "/" + max, offX + 250 * scaleX, y, Brushes.White);
+            y += lh;
+        }
+        return y;
+    }
     protected override void OnPaint(PaintEventArgs e) {
         Graphics g = e.Graphics;
         if (!gameFocused) return;   // never draw over other windows
@@ -1363,8 +1493,10 @@ class Overlay : Form {
             float top = offY + 34 * scaleY;
             Label(g, "HP " + p1[Addr.Health] + "/" + Addr.MaxHealth, offX + 20 * scaleX, top, Brushes.White);
             Label(g, "HP " + p2[Addr.Health] + "/" + Addr.MaxHealth, offX + 250 * scaleX, top, Brushes.White);
-            if (p2[Addr.HitsTaken] > 0) Label(g, p2[Addr.HitsTaken] + " HIT", offX + 20 * scaleX, top + lh, Brushes.Yellow);
-            if (p1[Addr.HitsTaken] > 0) Label(g, p1[Addr.HitsTaken] + " HIT", offX + 250 * scaleX, top + lh, Brushes.Yellow);
+            float row = DrawGauges(g, p1, p2, top + lh);
+            if (p2[Addr.HitsTaken] > 0) Label(g, p2[Addr.HitsTaken] + " HIT", offX + 20 * scaleX, row, Brushes.Yellow);
+            if (p1[Addr.HitsTaken] > 0) Label(g, p1[Addr.HitsTaken] + " HIT", offX + 250 * scaleX, row, Brushes.Yellow);
+            DrawMeter(g, State.ComboDmg, State.LastDmg, State.FrameInfo);
         }
         string mode = State.Recording ? "REC S" + (State.Slot + 1) + " " + State.SlotInput[State.Slot].Count + "f"
                     : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
@@ -1399,12 +1531,14 @@ class Overlay : Form {
             o.DrawHistory(g);
             float top = o.offY + 34 * o.scaleY;
             o.Label(g, "HP 103/103", o.offX + 20 * o.scaleX, top, Brushes.White);
-            o.Label(g, "3 HIT", o.offX + 20 * o.scaleX, top + o.lh, Brushes.Yellow);
+            byte[] pa = new byte[0x200], pb = new byte[0x200]; pa[StunGauge] = 103; pa[CrushGauge] = 103; pb[StunGauge] = 87; pb[CrushGauge] = 100;
+            o.Label(g, "3 HIT", o.offX + 20 * o.scaleX, o.DrawGauges(g, pa, pb, top + o.lh), Brushes.Yellow);
             o.Label(g, "HP 87/103", o.offX + 250 * o.scaleX, top, Brushes.White);
+            o.DrawMeter(g, 23, 9, "STARTUP 13  TOTAL 31  ADV -12", 14, 16, 87, 3, 100);
             o.Label(g, "DUMMY GUARD [S1 DOWN:MOVE UKEMI]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit", 6, h - o.lh - 4, Brushes.Lime);
             o.Label(g, "REV on time", 6, h - 2 * o.lh - 6, Brushes.Silver);
             State.GuardAction = 5; State.SetMotion[0] = 12; State.SetOn[1] = true; o.BuildMenu(); o.menuRow = 6;   // show a command with arrows
-            o.DrawMenu(g);
+            if (Environment.GetEnvironmentVariable("KOF98_PREVIEW_NOMENU") == null) o.DrawMenu(g);
             bmp.Save(path);
         }
     }
@@ -1450,6 +1584,7 @@ class Overlay : Form {
                 case "--side": State.DummySide = next() == 1 ? 0 : 1; i++; break;   // --side 1 = the dummy is 1P, --side 2 = 2P
                 case "--stock": State.StockMax = true; break;
                 case "--counter": State.CounterHit = true; break;
+                case "--no-meter": State.ShowComboDmg = false; State.ShowLastDmg = false; State.ShowFrames = false; State.ShowCounterDmg = false; State.ShowStun = false; State.ShowCrush = false; break;
                 case "--menu": State.OpenMenuAtStart = true; break;
                 case "--test": State.TestMode = next(); i++; if (State.TestMode == 3) { State.TestMode = 1; State.TestChain = true; } State.TestRuns = Math.Max(1, next()); i++; State.Test = true; break;
             }
