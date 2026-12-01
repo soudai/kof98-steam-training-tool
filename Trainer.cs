@@ -191,7 +191,20 @@ static class State {
     public static volatile int DownAction;   // on wake-up after a knockdown (or after a fall breaker): same values
     public static volatile bool Ukemi;       // fall breaker: tap A+B while 2P is falling from a knockdown
     public static volatile int GuardAction;  // 0 off, 1 preset move after blockstun, 2 slot after blockstun, 3..5 guard cancel during blockstun
-    public static volatile int MoveMotion = 3, MoveButton;   // preset move: index into Moves.Motions / Moves.Buttons (default 623+A)
+    // Preset moves: up to MoveSlots of them. Those switched on form the set the reversal picks from at random
+    // (a new pick after every reversal). MoveMotion / MoveButton are the pick currently armed.
+    public const int MoveSlots = 4;
+    public static readonly int[] SetMotion = { 3, 3, 3, 3 }, SetButton = { 0, 0, 0, 0 };   // index into Moves.Motions / Moves.Buttons (default 623+A)
+    public static readonly bool[] SetOn = { true, false, false, false };
+    public static volatile int MoveSlot;     // the one shown in the menu
+    public static volatile int MoveMotion = 3, MoveButton;
+    public static int MovesOn { get { int n = 0; foreach (bool b in SetOn) if (b) n++; return n; } }
+    public static void PickMove() {
+        List<int> on = new List<int>();
+        for (int i = 0; i < MoveSlots; i++) if (SetOn[i]) on.Add(i);
+        int k = on.Count == 0 ? 0 : on[rng.Next(on.Count)];   // nothing switched on: move 1
+        MoveMotion = SetMotion[k]; MoveButton = SetButton[k];
+    }
     public static volatile int RevDelay;     // extra frames on top of the fastest timing
     public static volatile string RevInfo = "";
     public static volatile bool Test; public static int TestMode = 1, TestRuns = 5, TestP1Motion, TestP1Button; public static bool TestChain;
@@ -498,6 +511,7 @@ static class InputWorker {
                 State.RevInfo = "REV late (learning timing)";
             }
         }
+        State.PickMove();   // the next reversal may be a different move of the set
     }
 
     // ---- self test (started with --test) ------------------------------------------
@@ -524,7 +538,7 @@ static class InputWorker {
                         State.CurLead = k < 0 ? -1 : State.ExpLeads[k];
                         State.CurGap = k < 0 || State.ExpGaps == null ? 0 : State.ExpGaps[Math.Min(k, State.ExpGaps.Length - 1)];
                         testLog.Add("--- run " + (testRuns + 1) + " lead=" + State.CurLead + " gap=" + State.CurGap);
-                    } else testLog.Add("--- run " + (testRuns + 1));
+                    } else testLog.Add("--- run " + (testRuns + 1) + " move=" + State.MoveMotion + "/" + State.MoveButton);
                 }
                 break;
             case 3:
@@ -729,7 +743,7 @@ static class Moves {
     static readonly Entry[] entries = {
         new Entry("(button only)", "", '\0', 0), new Entry("6", "6", '\0', 0), new Entry("4", "4", '\0', 0),
         new Entry("623", "623", '\0', 0), new Entry("421", "421", '\0', 0), new Entry("236", "236", '\0', 0), new Entry("214", "214", '\0', 0),
-        new Entry("41236", "41236", '\0', 0), new Entry("63214", "63214", '\0', 0),
+        new Entry("41236", "41236", '\0', 0), new Entry("63214", "63214", '\0', 0), new Entry("632146", "632146", '\0', 0),
         new Entry("236236", "236236", '\0', 0), new Entry("214214", "214214", '\0', 0), new Entry("2363214", "2363214", '\0', 0), new Entry("2141236", "2141236", '\0', 0),
         new Entry("[4]6 (charge back)", "6", '4', 0), new Entry("[2]8 (charge down)", "8", '2', 0),
         new Entry("ROLL FORWARD (A+B)", "", '\0', 0x30), new Entry("ROLL BACK (4+A+B)", "4", '\0', 0x30),
@@ -989,6 +1003,7 @@ class Overlay : Form {
     // F9 opens it; Up/Down pick a row, Left/Right change the value.
     class MenuItem {
         public string Name; public Func<string> Value; public Action<int> Change;
+        public bool Arrows;   // the value is a command: its numpad digits are drawn as arrows
         public MenuItem(string name, Func<string> value, Action<int> change) { Name = name; Value = value; Change = change; }
     }
     bool menuOpen; int menuRow; List<MenuItem> menu;
@@ -1001,9 +1016,14 @@ class Overlay : Form {
             new MenuItem("-- REVERSAL --", null, null),
             new MenuItem("After hit (standing)", delegate { return State.ActionNames[State.HitAction]; }, delegate(int d) { State.HitAction = Wrap(State.HitAction, d, State.ActionNames.Length); }),
             new MenuItem("After knockdown", delegate { return State.ActionNames[State.DownAction]; }, delegate(int d) { State.DownAction = Wrap(State.DownAction, d, State.ActionNames.Length); }),
-            new MenuItem("After guard", delegate { return State.GuardNames[State.GuardAction]; }, delegate(int d) { State.GuardAction = Wrap(State.GuardAction, d, State.GuardNames.Length); }),
-            new MenuItem("Move: command", delegate { return Moves.Motions[State.MoveMotion]; }, delegate(int d) { State.MoveMotion = Wrap(State.MoveMotion, d, Moves.Motions.Length); }),
-            new MenuItem("Move: button", delegate { return Moves.FixesButton(State.MoveMotion) ? "(set by command)" : Moves.Buttons[State.MoveButton]; }, delegate(int d) { State.MoveButton = Wrap(State.MoveButton, d, Moves.Buttons.Length); }),
+            new MenuItem("After guard", delegate { return State.GuardNames[State.GuardAction]; }, delegate(int d) { State.GuardAction = Wrap(State.GuardAction, d, State.GuardNames.Length); }) { Arrows = true },
+            new MenuItem("Move number", delegate {
+                    string on = ""; for (int i = 0; i < State.MoveSlots; i++) if (State.SetOn[i]) on += " " + (i + 1);
+                    return (State.MoveSlot + 1) + " of " + State.MoveSlots + "  (in use:" + (on == "" ? " 1" : on) + (State.MovesOn > 1 ? ", random)" : ")");
+                }, delegate(int d) { State.MoveSlot = Wrap(State.MoveSlot, d, State.MoveSlots); }),
+            new MenuItem("Move: use", delegate { return OnOff(State.SetOn[State.MoveSlot]); }, delegate(int d) { State.SetOn[State.MoveSlot] = !State.SetOn[State.MoveSlot]; State.PickMove(); }),
+            new MenuItem("Move: command", delegate { return Moves.Motions[State.SetMotion[State.MoveSlot]]; }, delegate(int d) { State.SetMotion[State.MoveSlot] = Wrap(State.SetMotion[State.MoveSlot], d, Moves.Motions.Length); State.PickMove(); }) { Arrows = true },
+            new MenuItem("Move: button", delegate { return Moves.FixesButton(State.SetMotion[State.MoveSlot]) ? "(set by command)" : Moves.Buttons[State.SetButton[State.MoveSlot]]; }, delegate(int d) { State.SetButton[State.MoveSlot] = Wrap(State.SetButton[State.MoveSlot], d, Moves.Buttons.Length); State.PickMove(); }),
             new MenuItem("Delay (frames)", delegate { return State.RevDelay == 0 ? "0 (fastest)" : "+" + State.RevDelay; }, delegate(int d) { State.RevDelay = Math.Max(0, Math.Min(60, State.RevDelay + d)); }),
             new MenuItem("Fall breaker (A+B)", delegate { return OnOff(State.Ukemi); }, delegate(int d) { State.Ukemi = !State.Ukemi; }),
             new MenuItem("-- DUMMY / PLAYBACK --", null, null),
@@ -1046,9 +1066,32 @@ class Overlay : Form {
             bool sel = i == menuRow;
             if (sel) using (SolidBrush hi = new SolidBrush(Color.FromArgb(40, 70, 130))) g.FillRectangle(hi, x + 4, ry, w - 8, rowH);
             g.DrawString(it.Name, font, sel ? Brushes.White : Brushes.Silver, x + chw * 2.5f, ry);
-            g.DrawString((sel ? "< " : "  ") + it.Value() + (sel ? " >" : ""), font, sel ? Brushes.Yellow : Brushes.Silver, x + chw * 25, ry);
+            Brush vb = sel ? Brushes.Yellow : Brushes.Silver; float vx = x + chw * 25;
+            if (!it.Arrows) g.DrawString((sel ? "< " : "  ") + it.Value() + (sel ? " >" : ""), font, vb, vx, ry);
+            else {
+                if (sel) g.DrawString("<", font, vb, vx, ry);
+                float ex = DrawCommand(g, it.Value(), vb, sel ? Color.Yellow : Color.Silver, vx + chw * 2, ry);
+                if (sel) g.DrawString(">", font, vb, ex + chw, ry);
+            }
         }
         g.DrawString("Up/Down select  Left/Right change  F9 close", font, Brushes.Gray, x + chw, y + hgt - foot + lh * 0.15f);
+    }
+
+    // Text in which the numpad digits 1-9 are drawn as arrows (6 = forward, shown as "right"). Returns the x after it.
+    float DrawCommand(Graphics g, string s, Brush brush, Color color, float x, float y) {
+        int[] bits = { 0, 0x06, 0x02, 0x0A, 0x04, 0, 0x08, 0x05, 0x01, 0x09 };   // numpad digit -> U01 D02 L04 R08
+        int i = 0;
+        while (i < s.Length) {
+            if (s[i] >= '1' && s[i] <= '9' && s[i] != '5') {
+                DrawArrow(g, bits[s[i] - '0'], x + chw * 1.3f, y + lh * 0.55f, color, lh / 16f * 0.75f);
+                x += chw * 2; i++;
+            } else {
+                int j = i; while (j < s.Length && !(s[j] >= '1' && s[j] <= '9' && s[j] != '5')) j++;
+                g.DrawString(s.Substring(i, j - i), font, brush, x, y);
+                x += chw * (j - i); i = j;
+            }
+        }
+        return x;
     }
 
     // drop the silent lead-in and tail of a recording
@@ -1266,6 +1309,7 @@ class Overlay : Form {
             o.Label(g, "HP 87/103", o.offX + 250 * o.scaleX, top, Brushes.White);
             o.Label(g, "DUMMY GUARD [S1 DOWN:MOVE UKEMI]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit", 6, h - o.lh - 4, Brushes.Lime);
             o.Label(g, "REV on time", 6, h - 2 * o.lh - 6, Brushes.Silver);
+            State.GuardAction = 5; State.SetMotion[0] = 12; State.SetOn[1] = true; o.BuildMenu(); o.menuRow = 6;   // show a command with arrows
             o.DrawMenu(g);
             bmp.Save(path);
         }
@@ -1294,8 +1338,13 @@ class Overlay : Form {
                 case "--exp-lead": if (i + 1 < argv.Length) { State.ExpLeads = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
                 case "--exp-gap": if (i + 1 < argv.Length) { State.ExpGaps = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
                 case "--guard": State.GuardAction = next(); i++; break;
-                case "--motion": State.MoveMotion = next(); i++; break;
-                case "--button": State.MoveButton = next(); i++; break;
+                case "--motion": State.SetMotion[0] = next(); State.PickMove(); i++; break;
+                case "--button": State.SetButton[0] = next(); State.PickMove(); i++; break;
+                case "--add-move": {   // --add-move MOTION BUTTON: one more move for the random set
+                    int k = Array.IndexOf(State.SetOn, false);
+                    if (k >= 0 && i + 2 < argv.Length) { State.SetMotion[k] = int.Parse(argv[i + 1]); State.SetButton[k] = int.Parse(argv[i + 2]); State.SetOn[k] = true; State.PickMove(); }
+                    i += 2; break;
+                }
                 case "--delay": State.RevDelay = next(); i++; break;
                 case "--jump-down": State.JumpDown = next(); i++; break;
                 case "--stance": State.Stance = next(); i++; break;
