@@ -209,7 +209,7 @@ static class State {
     }
     public static volatile int RevDelay;     // extra frames on top of the fastest timing
     public static volatile string RevInfo = "";
-    public static volatile bool Test; public static int TestMode = 1, TestRuns = 5, TestP1Motion, TestP1Button; public static bool TestChain;
+    public static volatile bool Test; public static int TestMode = 1, TestRuns = 5, TestP1Motion, TestP1Button; public static bool TestChain; public static int TestDist = 0x24;
     // measurement of the input buffer (--exp-lead a,b,c [--exp-gap a,b,c]); CurLead < 0 = normal operation
     public static int[] ExpLeads, ExpGaps; public static volatile int CurLead = -1, CurGap;
     public static volatile int JumpDown = -1;      // (measurements) frames of "down" before a reversal jump; -1 = the entry's default
@@ -398,7 +398,13 @@ static class InputWorker {
     // buttonFrame = frame on which the button (or the first recorded input) should be read
     static long plannedFrame = -1;   // frame on which the scheduled button / first recorded input is due
     static int plannedLead = ButtonLead;   // how many frames before T the scheduled input is aimed
-    static byte scriptFacing;        // the way the dummy faced when the script was built
+    static byte scriptFacing;        // the side the script was built for (1 = opponent to the right)
+    static bool scriptSided, scriptSideChecked;   // lever / dash script: its direction is settled once, when it starts
+    // Which way the dummy has to face to look at the opponent, from the two X positions.
+    static byte SideFacing(byte fallback) {
+        int px = (short)Mem.U16(PlayerAddr + Addr.PosX + 2), dx = BitConverter.ToInt16(p2Buf, Addr.PosX + 2);
+        return px > dx ? (byte)1 : px < dx ? (byte)0 : fallback;
+    }
     static bool scriptLever;         // the running script only holds the lever (or nothing): a new hit ends it
     const int LeverLead = 4, LeverHold = 60;
     static bool scriptHop;           // the running script is a small jump: up is let go as soon as the jump starts
@@ -420,14 +426,16 @@ static class InputWorker {
             bool buffered = predictedT && State.RevDelay == 0 && State.CurLead < 0 && !lever && Moves.IsCommandMove(State.MoveMotion);
             // Jumps have no button: the "button frame" is the first frame the up direction is read on.
             bool jump = Moves.IsJump(State.MoveMotion);
-            int lead = jump ? Moves.JumpLead(State.MoveMotion) : lever ? LeverLead : ButtonLead;
+            bool dash = Moves.IsDash(State.MoveMotion);   // tap, neutral, tap: timed on the second tap
+            int lead = jump ? Moves.JumpLead(State.MoveMotion) : dash ? Moves.DashLead : lever ? LeverLead : ButtonLead;
             long buttonFrame = !predictedT ? freeFrame + State.RevDelay
                              : buffered ? freeFrame - BufferLead : freeFrame - lead + State.RevDelay;
-            int hold = buffered ? BufferLead + 5 : jump ? Moves.JumpHold(State.MoveMotion, predictedT) : lever ? LeverHold : 3, gap = 0;
+            int hold = buffered ? BufferLead + 5 : jump ? Moves.JumpHold(State.MoveMotion, predictedT) : dash ? Moves.DashHold(State.MoveMotion) : lever ? LeverHold : 3, gap = 0;
             if (State.CurLead >= 0 && predictedT) {   // measurement runs: explicit lead and gap (for a jump the "gap" is how long up is held)
                 buttonFrame = freeFrame - State.CurLead; lead = State.CurLead;
                 if (jump) hold = State.CurGap > 0 ? State.CurGap : State.CurLead + 8;
                 else if (lever) hold = LeverHold;
+                else if (dash) hold = Moves.DashHold(State.MoveMotion);
                 else { hold = State.CurLead + 4; gap = State.CurGap; }
             }
             plannedLead = lead;
@@ -435,11 +443,14 @@ static class InputWorker {
                 // keep a script whose button is already going out, or which aims at (nearly) the same frame
                 if (absFrame + 1 >= plannedFrame || Math.Abs(plannedFrame - buttonFrame) <= 2) return;
             }
+            // Guard / crouch / dash directions go by where the opponent stands, not by the facing flag: after a
+            // throw that leaves the dummy with its back turned (Kyo's D throw) the flag points the wrong way.
+            if (lever || dash) facing = SideFacing(facing);
             int bi; byte[] seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi, gap, hold);
             long start = buttonFrame - bi;
             if (start <= absFrame) start = absFrame + 1;   // too late for the whole motion: start right away
             script = seq; scriptStart = start; pendingPlay = -1; plannedFrame = start + bi; plannedBuffered = buffered;
-            scriptHop = Moves.IsSmallJump(State.MoveMotion); scriptLever = lever; scriptFacing = facing;
+            scriptHop = Moves.IsSmallJump(State.MoveMotion); scriptLever = lever; scriptSided = lever || dash; scriptFacing = facing; scriptSideChecked = false;
         } else if (action == 2) {
             if (ScriptRunning) return;
             long startFrame = predictedT ? freeFrame - ButtonLead + State.RevDelay : freeFrame + State.RevDelay;
@@ -472,7 +483,7 @@ static class InputWorker {
             if (g >= 3 && !State.Recording && !State.Playing) {
                 byte back = facing == 1 ? (byte)0x04 : (byte)0x08;
                 byte b = g == 3 ? (byte)0xC0 : g == 4 ? (byte)0x30 : (byte)(0x30 | back);
-                scriptHop = false; scriptLever = false; script = new byte[] { b, b, b }; scriptStart = absFrame + 1 + State.RevDelay; pendingPlay = -1;
+                scriptHop = false; scriptLever = false; scriptSided = false; script = new byte[] { b, b, b }; scriptStart = absFrame + 1 + State.RevDelay; pendingPlay = -1;
             }
         }
         // the status byte keeps bit 7 set on the last frame(s) of blockstun and of getting up
@@ -528,7 +539,7 @@ static class InputWorker {
     // Drives 1P by itself (walk in, then a sweep or a standing C), so the reversal settings can be
     // checked without anyone at the controls. Writes one line per frame to selftest.log.
     const uint IdleRoutine = 0x103965;
-    static byte[] testP1Seq;
+    static byte[] testP1Seq; static int testLastX, testStuck;
     static int testPhase, testCount, testRuns; static long testLastMs; static readonly Stopwatch testClock = Stopwatch.StartNew();
     static readonly List<string> testLog = new List<string>();
     static void TestStep() {
@@ -538,7 +549,10 @@ static class InputWorker {
         byte fwd = p1Buf[Addr.Facing] == 1 ? (byte)0x08 : (byte)0x04; byte o = 0;
         switch (testPhase) {
             case 0: if (r1 == IdleRoutine && (r2 == IdleRoutine || r2 == 0x10399F) && !busy) { if (++testCount >= 40) { testPhase = 1; testCount = 0; } } else testCount = 0; break;
-            case 1: if (Math.Abs(x1 - x2) <= 0x24) { testPhase = 2; testCount = 0; } else o = fwd; break;
+            case 1:   // walk in: to the usual distance, or (--test-dist 0) until the dummy is in the way
+                if (x1 == testLastX) testStuck++; else { testStuck = 0; testLastX = x1; }
+                if (State.TestDist > 0 ? Math.Abs(x1 - x2) <= State.TestDist : testStuck >= 20) { testPhase = 2; testCount = 0; testStuck = 0; } else o = fwd;
+                break;
             case 2:
                 if (++testCount >= 20) {
                     testPhase = 3; testCount = 0;
@@ -676,9 +690,14 @@ static class InputWorker {
                         } else State.Recording = false;
                     }
                 } else if (ScriptRunning) {
-                    byte sv = script[absFrame + 1 - scriptStart];
-                    if (scriptLever && facing != scriptFacing) sv = SwapLR(sv);   // the opponent crossed over: keep "back" pointing away from them
-                    Mem.W8(Addr.OverrideByte, sv);
+                    // The direction of a lever / dash script is settled on its first frame (the opponent may have
+                    // changed sides since it was planned) and then stays as it is: no flipping half-way through.
+                    if (scriptSided && !scriptSideChecked) {
+                        scriptSideChecked = true;
+                        byte sf = SideFacing(scriptFacing);
+                        if (sf != scriptFacing) { for (int k = 0; k < script.Length; k++) script[k] = SwapLR(script[k]); scriptFacing = sf; }
+                    }
+                    Mem.W8(Addr.OverrideByte, script[absFrame + 1 - scriptStart]);
                 } else if (ukemi) {
                     Mem.W8(Addr.OverrideByte, (absFrame & 1) == 0 ? (byte)(0x30 | hold) : hold);   // tap A+B every other frame, never letting go of a charge
                 } else if (play) {
@@ -750,7 +769,7 @@ static class CharData {
 static class Moves {
     // name shown in the menu, motion in numpad notation, direction to hold beforehand for charge
     // moves ('\0' = none), buttons that the entry fixes by itself (0 = use the "Move: button" setting)
-    // Jump: 0 = not a jump, 1 = big jump (hyper hop), 2 = small jump (hop), 3 = no action at all (neutral)
+    // Jump: 0 = not a jump, 1 = big jump (hyper hop), 2 = small jump (hop), 3 = no action at all (neutral), 4 = dash / backstep (tap, neutral, tap)
     class Entry { public string Name, Motion; public char Hold; public byte Fixed; public int Jump;
         public Entry(string n, string m, char h, byte f, int j = 0) { Name = n; Motion = m; Hold = h; Fixed = f; Jump = j; } }
     static readonly Entry[] entries = {
@@ -762,6 +781,7 @@ static class Moves {
         new Entry("[4]6 (charge back)", "6", '4', 0), new Entry("[2]8 (charge down)", "8", '2', 0),
         new Entry("ROLL FORWARD (A+B)", "", '\0', 0x30), new Entry("ROLL BACK (4+A+B)", "4", '\0', 0x30),
         new Entry("BIG JUMP FORWARD (9)", "9", '\0', 0, 1), new Entry("BIG JUMP BACK (7)", "7", '\0', 0, 1), new Entry("SMALL JUMP UP (8)", "8", '\0', 0, 2),
+        new Entry("DASH FORWARD (66)", "6", '\0', 0, 4), new Entry("BACKSTEP (44)", "4", '\0', 0, 4),
         new Entry("NO ACTION (neutral)", "", '\0', 0, 3),
     };
     public static readonly string[] Motions = Array.ConvertAll(entries, delegate(Entry e) { return e.Name; });
@@ -775,6 +795,10 @@ static class Moves {
         Entry e = Get(motion);
         return e.Jump == 3 || (e.Jump == 0 && e.Fixed == 0 && buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button] == 0);
     }
+    public static bool IsDash(int motion) { return Get(motion).Jump == 4; }
+    // second tap this many frames before T; a forward dash keeps running while the lever is held
+    public const int DashLead = 3;
+    public static int DashHold(int motion) { return Get(motion).Motion == "6" ? 20 : 6; }
     public static bool IsSmallJump(int motion) { return Get(motion).Jump == 2; }
     // how many frames before the dummy is free the up direction is first read, and how long it is held from then on
     public static int JumpLead(int motion) { return Get(motion).Jump == 1 ? BigJumpLead : SmallJumpLead; }
@@ -813,6 +837,13 @@ static class Moves {
         byte btn = en.Fixed != 0 ? en.Fixed : buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button];
         List<byte> seq = new List<byte>(); byte lastDir = 0;
         if (en.Jump == 3) { buttonIndex = 0; return new byte[hold]; }   // neutral for `hold` frames
+        if (en.Jump == 4) {   // tap, let go, tap again and hold
+            byte d = Dir(m[0], facing);
+            seq.Add(d); seq.Add(d); seq.Add(d); seq.Add(0); seq.Add(0); seq.Add(0);   // three frames each: survives a frame that reaches the game late
+            buttonIndex = seq.Count;
+            for (int i = 0; i < hold; i++) seq.Add(d);
+            return seq.ToArray();
+        }
         if (en.Jump != 0) {   // optional "down" first, then the up direction held for `hold` frames; no button
             int dn = State.JumpDown >= 0 ? State.JumpDown : en.Jump == 1 ? BigJumpDown : 0;
             for (int i = 0; i < dn; i++) seq.Add(0x02);
@@ -1369,6 +1400,7 @@ class Overlay : Form {
                     i += 2; break;
                 }
                 case "--delay": State.RevDelay = next(); i++; break;
+                case "--test-dist": State.TestDist = next(); i++; break;
                 case "--jump-down": State.JumpDown = next(); i++; break;
                 case "--stance": State.Stance = next(); i++; break;
                 case "--side": State.DummySide = next() == 1 ? 0 : 1; i++; break;   // --side 1 = the dummy is 1P, --side 2 = 2P
