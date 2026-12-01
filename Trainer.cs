@@ -196,10 +196,10 @@ static class State {
     // Preset moves: up to MoveSlots of them. Those switched on form the set the reversal picks from at random
     // (a new pick after every reversal). MoveMotion / MoveButton are the pick currently armed.
     public const int MoveSlots = 4;
-    public static readonly int[] SetMotion = { 3, 3, 3, 3 }, SetButton = { 0, 0, 0, 0 };   // index into Moves.Motions / Moves.Buttons (default 623+A)
+    public static readonly int[] SetMotion = { 6, 6, 6, 6 }, SetButton = { 0, 0, 0, 0 };   // index into Moves.Motions / Moves.Buttons (default 623+A)
     public static readonly bool[] SetOn = { true, false, false, false };
     public static volatile int MoveSlot;     // the one shown in the menu
-    public static volatile int MoveMotion = 3, MoveButton;
+    public static volatile int MoveMotion = 6, MoveButton;
     public static int MovesOn { get { int n = 0; foreach (bool b in SetOn) if (b) n++; return n; } }
     public static void PickMove() {
         List<int> on = new List<int>();
@@ -398,6 +398,9 @@ static class InputWorker {
     // buttonFrame = frame on which the button (or the first recorded input) should be read
     static long plannedFrame = -1;   // frame on which the scheduled button / first recorded input is due
     static int plannedLead = ButtonLead;   // how many frames before T the scheduled input is aimed
+    static byte scriptFacing;        // the way the dummy faced when the script was built
+    static bool scriptLever;         // the running script only holds the lever (or nothing): a new hit ends it
+    const int LeverLead = 4, LeverHold = 60;
     static bool scriptHop;           // the running script is a small jump: up is let go as soon as the jump starts
     static bool plannedBuffered;     // the scheduled move relies on the game's input buffer (button held early)
     // freeFrame = the frame 2P is expected to become free on (T). predictedT = it is a prediction; otherwise
@@ -411,16 +414,20 @@ static class InputWorker {
             // a few frames of slack on both sides. A requested delay cannot use the buffer: it needs the exact frame.
             // Only command moves get the long buffer. Rolls (A+B) held early never come out, and a plain button
             // held 6 frames early does not come out either, so those use the exact frame too.
-            bool buffered = predictedT && State.RevDelay == 0 && State.CurLead < 0 && Moves.IsCommandMove(State.MoveMotion);
+            // Lever only (guard, crouch, walk ...) or nothing at all: no button to time. The direction goes in a
+            // few frames before T, so a guard is up on the very first frame, and stays for about a second.
+            bool lever = Moves.IsLeverOnly(State.MoveMotion, State.MoveButton);
+            bool buffered = predictedT && State.RevDelay == 0 && State.CurLead < 0 && !lever && Moves.IsCommandMove(State.MoveMotion);
             // Jumps have no button: the "button frame" is the first frame the up direction is read on.
             bool jump = Moves.IsJump(State.MoveMotion);
-            int lead = jump ? Moves.JumpLead(State.MoveMotion) : ButtonLead;
+            int lead = jump ? Moves.JumpLead(State.MoveMotion) : lever ? LeverLead : ButtonLead;
             long buttonFrame = !predictedT ? freeFrame + State.RevDelay
                              : buffered ? freeFrame - BufferLead : freeFrame - lead + State.RevDelay;
-            int hold = buffered ? BufferLead + 5 : jump ? Moves.JumpHold(State.MoveMotion, predictedT) : 3, gap = 0;
+            int hold = buffered ? BufferLead + 5 : jump ? Moves.JumpHold(State.MoveMotion, predictedT) : lever ? LeverHold : 3, gap = 0;
             if (State.CurLead >= 0 && predictedT) {   // measurement runs: explicit lead and gap (for a jump the "gap" is how long up is held)
                 buttonFrame = freeFrame - State.CurLead; lead = State.CurLead;
                 if (jump) hold = State.CurGap > 0 ? State.CurGap : State.CurLead + 8;
+                else if (lever) hold = LeverHold;
                 else { hold = State.CurLead + 4; gap = State.CurGap; }
             }
             plannedLead = lead;
@@ -432,7 +439,7 @@ static class InputWorker {
             long start = buttonFrame - bi;
             if (start <= absFrame) start = absFrame + 1;   // too late for the whole motion: start right away
             script = seq; scriptStart = start; pendingPlay = -1; plannedFrame = start + bi; plannedBuffered = buffered;
-            scriptHop = Moves.IsSmallJump(State.MoveMotion);
+            scriptHop = Moves.IsSmallJump(State.MoveMotion); scriptLever = lever; scriptFacing = facing;
         } else if (action == 2) {
             if (ScriptRunning) return;
             long startFrame = predictedT ? freeFrame - ButtonLead + State.RevDelay : freeFrame + State.RevDelay;
@@ -453,6 +460,7 @@ static class InputWorker {
         bool guardNow = p2Buf[Addr.StunState] == 1 && (blockRoutine || (busy && sawBlock));
         if (!busy) {
             if (!hitNow && !guardNow) return;
+            if (hitNow && scriptLever && script != null) { scriptEnd = absFrame + 1; script = null; }   // hit while holding the lever: make room for the next reversal
             busy = true; busySince = absFrame; ukemiNow = State.Coin(); sawHit = false; sawBlock = false; predicted = false; down = false; lastRoutine = 0; entered.Clear();
         }
         sawHit |= hitNow;
@@ -464,7 +472,7 @@ static class InputWorker {
             if (g >= 3 && !State.Recording && !State.Playing) {
                 byte back = facing == 1 ? (byte)0x04 : (byte)0x08;
                 byte b = g == 3 ? (byte)0xC0 : g == 4 ? (byte)0x30 : (byte)(0x30 | back);
-                scriptHop = false; script = new byte[] { b, b, b }; scriptStart = absFrame + 1 + State.RevDelay; pendingPlay = -1;
+                scriptHop = false; scriptLever = false; script = new byte[] { b, b, b }; scriptStart = absFrame + 1 + State.RevDelay; pendingPlay = -1;
             }
         }
         // the status byte keeps bit 7 set on the last frame(s) of blockstun and of getting up
@@ -668,7 +676,9 @@ static class InputWorker {
                         } else State.Recording = false;
                     }
                 } else if (ScriptRunning) {
-                    Mem.W8(Addr.OverrideByte, script[absFrame + 1 - scriptStart]);
+                    byte sv = script[absFrame + 1 - scriptStart];
+                    if (scriptLever && facing != scriptFacing) sv = SwapLR(sv);   // the opponent crossed over: keep "back" pointing away from them
+                    Mem.W8(Addr.OverrideByte, sv);
                 } else if (ukemi) {
                     Mem.W8(Addr.OverrideByte, (absFrame & 1) == 0 ? (byte)(0x30 | hold) : hold);   // tap A+B every other frame, never letting go of a charge
                 } else if (play) {
@@ -740,24 +750,31 @@ static class CharData {
 static class Moves {
     // name shown in the menu, motion in numpad notation, direction to hold beforehand for charge
     // moves ('\0' = none), buttons that the entry fixes by itself (0 = use the "Move: button" setting)
-    // Jump: 0 = not a jump, 1 = big jump (hyper hop), 2 = small jump (hop)
+    // Jump: 0 = not a jump, 1 = big jump (hyper hop), 2 = small jump (hop), 3 = no action at all (neutral)
     class Entry { public string Name, Motion; public char Hold; public byte Fixed; public int Jump;
         public Entry(string n, string m, char h, byte f, int j = 0) { Name = n; Motion = m; Hold = h; Fixed = f; Jump = j; } }
     static readonly Entry[] entries = {
         new Entry("(button only)", "", '\0', 0), new Entry("6", "6", '\0', 0), new Entry("4", "4", '\0', 0),
+        new Entry("1", "1", '\0', 0), new Entry("2", "2", '\0', 0), new Entry("3", "3", '\0', 0),
         new Entry("623", "623", '\0', 0), new Entry("421", "421", '\0', 0), new Entry("236", "236", '\0', 0), new Entry("214", "214", '\0', 0),
         new Entry("41236", "41236", '\0', 0), new Entry("63214", "63214", '\0', 0), new Entry("632146", "632146", '\0', 0),
         new Entry("236236", "236236", '\0', 0), new Entry("214214", "214214", '\0', 0), new Entry("2363214", "2363214", '\0', 0), new Entry("2141236", "2141236", '\0', 0),
         new Entry("[4]6 (charge back)", "6", '4', 0), new Entry("[2]8 (charge down)", "8", '2', 0),
         new Entry("ROLL FORWARD (A+B)", "", '\0', 0x30), new Entry("ROLL BACK (4+A+B)", "4", '\0', 0x30),
         new Entry("BIG JUMP FORWARD (9)", "9", '\0', 0, 1), new Entry("BIG JUMP BACK (7)", "7", '\0', 0, 1), new Entry("SMALL JUMP UP (8)", "8", '\0', 0, 2),
+        new Entry("NO ACTION (neutral)", "", '\0', 0, 3),
     };
     public static readonly string[] Motions = Array.ConvertAll(entries, delegate(Entry e) { return e.Name; });
-    public static readonly string[] Buttons = { "A", "B", "C", "D", "A+B", "C+D", "A+B+C" };
-    static readonly byte[] buttonBits = { 0x10, 0x20, 0x40, 0x80, 0x30, 0xC0, 0x70 };
+    public static readonly string[] Buttons = { "A", "B", "C", "D", "A+B", "C+D", "A+B+C", "NONE (lever only)" };
+    static readonly byte[] buttonBits = { 0x10, 0x20, 0x40, 0x80, 0x30, 0xC0, 0x70, 0x00 };
     static Entry Get(int motion) { return entries[motion < 0 || motion >= entries.Length ? 0 : motion]; }
     public static bool FixesButton(int motion) { Entry e = Get(motion); return e.Fixed != 0 || e.Jump != 0; }
-    public static bool IsJump(int motion) { return Get(motion).Jump != 0; }
+    public static bool IsJump(int motion) { int j = Get(motion).Jump; return j == 1 || j == 2; }
+    // no button involved: "NO ACTION", or any command with the button set to NONE (rolls and jumps bring their own input)
+    public static bool IsLeverOnly(int motion, int button) {
+        Entry e = Get(motion);
+        return e.Jump == 3 || (e.Jump == 0 && e.Fixed == 0 && buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button] == 0);
+    }
     public static bool IsSmallJump(int motion) { return Get(motion).Jump == 2; }
     // how many frames before the dummy is free the up direction is first read, and how long it is held from then on
     public static int JumpLead(int motion) { return Get(motion).Jump == 1 ? BigJumpLead : SmallJumpLead; }
@@ -795,6 +812,7 @@ static class Moves {
         Entry en = Get(motion); string m = en.Motion;
         byte btn = en.Fixed != 0 ? en.Fixed : buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button];
         List<byte> seq = new List<byte>(); byte lastDir = 0;
+        if (en.Jump == 3) { buttonIndex = 0; return new byte[hold]; }   // neutral for `hold` frames
         if (en.Jump != 0) {   // optional "down" first, then the up direction held for `hold` frames; no button
             int dn = State.JumpDown >= 0 ? State.JumpDown : en.Jump == 1 ? BigJumpDown : 0;
             for (int i = 0; i < dn; i++) seq.Add(0x02);
