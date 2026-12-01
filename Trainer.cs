@@ -168,13 +168,14 @@ static class State {
     public static volatile bool RefillHealth = true;
     public static volatile bool FreezeTimer = true;
     public static volatile bool StockMax;          // keep both players' power stocks full
+    public static volatile bool CounterHit;        // the first hit on the dummy always counts as a counter hit
     public static volatile int DummySide = 1;      // which player is the dummy: 0 = 1P, 1 = 2P (the other one is you)
     public static volatile int Stance;             // 0 none, 1 crouch, 2 stand guard, 3 crouch guard, 4 jump
     public static volatile bool Recording;
     public static volatile bool Playing;
     public static volatile bool Loop;
     public static volatile int PlayIndex;
-    public static readonly string[] StanceNames = { "OFF", "CROUCH", "GUARD", "CROUCH GUARD", "JUMP" };
+    public static readonly string[] StanceNames = { "OFF", "CROUCH", "GUARD", "CROUCH GUARD", "JUMP", "RANDOM GUARD" };
 
     // Recording slots. Each holds one raw 2P pad byte per frame plus 2P's facing at that frame.
     public const int SlotCount = 5;
@@ -209,7 +210,7 @@ static class State {
     }
     public static volatile int RevDelay;     // extra frames on top of the fastest timing
     public static volatile string RevInfo = "";
-    public static volatile bool Test; public static int TestMode = 1, TestRuns = 5, TestP1Motion, TestP1Button; public static bool TestChain; public static int TestDist = 0x24;
+    public static volatile bool Test; public static int TestMode = 1, TestRuns = 5, TestP1Motion, TestP1Button; public static bool TestChain; public static byte[] TestP1Seq; public static bool TestDump; public static int[][] TestPoke, TestPokeP, TestSet; public static int TestDist = 0x24;
     // measurement of the input buffer (--exp-lead a,b,c [--exp-gap a,b,c]); CurLead < 0 = normal operation
     public static int[] ExpLeads, ExpGaps; public static volatile int CurLead = -1, CurGap;
     public static volatile int JumpDown = -1;      // (measurements) frames of "down" before a reversal jump; -1 = the entry's default
@@ -541,7 +542,7 @@ static class InputWorker {
     const uint IdleRoutine = 0x103965;
     static byte[] testP1Seq; static int testLastX, testStuck;
     static int testPhase, testCount, testRuns; static long testLastMs; static readonly Stopwatch testClock = Stopwatch.StartNew();
-    static readonly List<string> testLog = new List<string>();
+    static readonly List<string> testLog = new List<string>(), testDump = new List<string>();
     static void TestStep() {
         Mem.Read(PlayerAddr, p1Buf, 0x200);
         int x1 = BitConverter.ToInt16(p1Buf, Addr.PosX + 2), x2 = BitConverter.ToInt16(p2Buf, Addr.PosX + 2);
@@ -572,6 +573,10 @@ static class InputWorker {
                     o = testP1Seq[Math.Min(testCount, testP1Seq.Length - 1)];
                     if (++testCount >= testP1Seq.Length) { testPhase = 4; testCount = 0; }
                 }
+                else if (State.TestMode == 5) {   // 1P plays raw input bytes (--p1seq 40x3,00x30,40x3; directions as stored, not mirrored)
+                    o = State.TestP1Seq[Math.Min(testCount, State.TestP1Seq.Length - 1)];
+                    if (++testCount >= State.TestP1Seq.Length) { testPhase = 4; testCount = 0; }
+                }
                 else { o = 0x40; if (++testCount >= 3) { testPhase = 4; testCount = 0; } }
                 break;
             case 4:
@@ -588,13 +593,19 @@ static class InputWorker {
                 break;
         }
         Mem.W8(Addr.TestByte, o);
+        // research aids: OR bits into the dummy / the player every frame, dump both structs
+        if (State.TestPoke != null && testPhase >= 2) foreach (int[] pk in State.TestPoke) Mem.W8(DummyAddr + pk[0], (byte)(Mem.U8(DummyAddr + pk[0]) | pk[1]));
+        if (State.TestSet != null && testPhase >= 2) foreach (int[] pk in State.TestSet) Mem.W8(DummyAddr + pk[0], (byte)pk[1]);
+        if (State.TestPokeP != null && testPhase >= 2) foreach (int[] pk in State.TestPokeP) Mem.W8(PlayerAddr + pk[0], (byte)(Mem.U8(PlayerAddr + pk[0]) | pk[1]));
+        if (State.TestDump && testPhase >= 3 && testCount < 200) testDump.Add("f=" + absFrame + " D " + BitConverter.ToString(p2Buf).Replace("-", "") + " P " + BitConverter.ToString(p1Buf).Replace("-", ""));
         long nowMs = testClock.ElapsedMilliseconds; long dt = nowMs - testLastMs; testLastMs = nowMs;
         if (testPhase >= 3 && testCount < 260)
-            testLog.Add(string.Format("dt={11} ch={15:x2} x1={12:x} x2={13:x} p1rt={14:x6} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10}",
+            testLog.Add(string.Format("dt={11} ch={15:x2} x1={12:x} x2={13:x} p1rt={14:x6} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10} hp={16} php={17}",
                 absFrame, r2, p2Buf[Addr.HitsTaken], p2Buf[Addr.StunState], p2Buf[Addr.Status], Mem.U8(DummyInput), BitConverter.ToUInt16(p2Buf, Addr.PosY),
-                p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt, x1, x2, r1, p2Buf[Addr.CharId]));
+                p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt, x1, x2, r1, p2Buf[Addr.CharId], p2Buf[Addr.Health], p1Buf[Addr.Health]));
     }
     public static void FlushTestLog() {
+        try { if (State.TestDump) File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.dump"), testDump.ToArray()); } catch { }
         try { File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.log"), testLog.ToArray()); } catch { }
     }
 
@@ -609,6 +620,27 @@ static class InputWorker {
     static int DummyRaw { get { return State.DummySide == 1 ? Addr.P2Raw : Addr.P1Prev; } }
 
     static int guardFrames; static byte facingNow;
+    // Counter hit. Each player has three hurtboxes (5 bytes each from +0x95: type, x, y, rx, ry). Their type is
+    // 1 / 2 normally and 3 / 4 while the character is in a special move; an attack that touches a box of type 3 / 4
+    // is a counter hit (measured: Kyo standing C does 9 instead of 14-15 only depending on these two bytes).
+    // So while the dummy has not been hit yet, its normal boxes are relabelled; once it is in a combo they are left
+    // alone, which makes only the first hit a counter. Done on every pass of the loop, because the game writes the
+    // types again whenever the animation changes.
+    const int HurtBoxes = 0x95;
+    static readonly byte[] boxTmp = new byte[11];
+    static bool counterForced;
+    static void ForceCounter() {
+        bool inCombo = p2Buf[Addr.HitsTaken] != 0 || busy;
+        if (inCombo && !counterForced) return;
+        if (!Mem.Read(DummyAddr + HurtBoxes, boxTmp, 11)) return;
+        for (int k = 0; k <= 10; k += 5) {
+            byte t = boxTmp[k];
+            if (!inCombo) { if (t == 1 || t == 2) Mem.W8(DummyAddr + HurtBoxes + k, (byte)(t + 2)); }
+            else if (t == 3 || t == 4) Mem.W8(DummyAddr + HurtBoxes + k, (byte)(t - 2));   // back to normal for the rest of the combo
+        }
+        counterForced = !inCombo;
+    }
+    static int lastPressed; static bool guardLow;   // random guard: the opponent's buttons last frame, and the current pick
     static bool ukemiNow;   // random fall breaker: whether to break the fall in the episode in progress
     static void Loop() {
         ushort lastFrame = 0; bool first = true; int side = State.DummySide;
@@ -721,15 +753,22 @@ static class InputWorker {
                     // Guard: react to 1P pressing a button (so "back" is already held when the attack
                     // starts) as well as to visible attack/guard boxes, and keep holding for about a second
                     // afterwards. Holding steadily avoids back-neutral-back, which the game reads as a backstep.
-                    if (stance == 2 || stance == 3) {
-                        if ((Mem.U8(PlayerInput) & 0xF0) != 0 || OpponentThreat()) guardFrames = 60;
+                    int eff = stance;
+                    if (stance == 2 || stance == 3 || stance == 5) {
+                        int pressed = Mem.U8(PlayerInput) & 0xF0; bool newPress = pressed != 0 && lastPressed == 0; lastPressed = pressed;
+                        bool threat = pressed != 0 || OpponentThreat();
+                        // random guard: standing or crouching, decided anew for every attack (each new button press)
+                        if (stance == 5 && threat && (newPress || guardFrames == 0)) guardLow = State.Coin();
+                        if (threat) guardFrames = 60;
                         else if (guardFrames > 0) guardFrames--;
+                        if (stance == 5) eff = guardFrames > 0 && guardLow ? 3 : 2;
                     } else guardFrames = 0;
-                    Mem.W8(Addr.OverrideByte, (byte)(StanceInput(stance, facing, guardFrames > 0) | hold));
+                    Mem.W8(Addr.OverrideByte, (byte)(StanceInput(eff, facing, guardFrames > 0) | hold));
                 } else Mem.W8(Addr.OverrideByte, hold);   // nothing else to feed: neutral, or the charge direction (never leave a scripted input behind)
             }
             // tight polling while frame accuracy matters, otherwise sleep
-            bool armed = State.HitAction != 0 || State.DownAction != 0 || State.GuardAction != 0 || State.Ukemi || State.Test;
+            if (State.CounterHit) ForceCounter();
+            bool armed = State.CounterHit || State.HitAction != 0 || State.DownAction != 0 || State.GuardAction != 0 || State.Ukemi || State.Test;
             if (rec || play || scripted || busy || armed) Thread.SpinWait(2000); else Thread.Sleep(1);
         }
     }
@@ -1089,6 +1128,7 @@ class Overlay : Form {
             new MenuItem("-- GAME --", null, null),
             new MenuItem("HP refill", delegate { return OnOff(State.RefillHealth); }, delegate(int d) { State.RefillHealth = !State.RefillHealth; }),
             new MenuItem("Power stock max", delegate { return OnOff(State.StockMax); }, delegate(int d) { State.StockMax = !State.StockMax; }),
+            new MenuItem("Counter hit (first hit)", delegate { return OnOff(State.CounterHit); }, delegate(int d) { State.CounterHit = !State.CounterHit; }),
             new MenuItem("Infinite time", delegate { return OnOff(State.FreezeTimer); }, delegate(int d) { State.FreezeTimer = !State.FreezeTimer; }),
             new MenuItem("-- DISPLAY --", null, null),
             new MenuItem("Hitboxes", delegate { return OnOff(State.ShowBoxes); }, delegate(int d) { State.ShowBoxes = !State.ShowBoxes; }),
@@ -1328,7 +1368,7 @@ class Overlay : Form {
         string mode = State.Recording ? "REC S" + (State.Slot + 1) + " " + State.SlotInput[State.Slot].Count + "f"
                     : State.Playing ? "PLAY S" + (State.PlaySlot + 1) + " " + (State.DelayLeft > 0 ? "wait " + State.DelayLeft : State.PlayIndex + "/" + State.SlotInput[State.PlaySlot].Count)
                     : "DUMMY(" + (State.DummySide == 1 ? "2P" : "1P") + ") " + State.StanceNames[State.Stance];
-        string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.StockMax ? " PWR" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
+        string opts = "S" + (State.Slot + 1) + (State.RandomSlot ? " RND" : "") + (State.Loop ? " LOOP" : "") + (State.StockMax ? " PWR" : "") + (State.CounterHit ? " CH" : "") + (State.MaxDelay > 0 ? " DLY" + State.MaxDelay : "")
                     + (State.HitAction != 0 ? " HIT:" + State.ActionNames[State.HitAction] : "") + (State.DownAction != 0 ? " DOWN:" + State.ActionNames[State.DownAction] : "") + (State.Ukemi ? (State.UkemiRandom ? " UKEMI:RND" : " UKEMI") : "") + (State.GuardAction != 0 ? " GUARD:" + (State.GuardAction >= 3 ? "GC" : State.GuardNames[State.GuardAction].Substring(0, 4)) : "");
         string line = (State.InFight ? "" : "(waiting for a round) ") + mode + " [" + opts + "]  F1 box F2 hp F3 dummy F4 time F5 rec F6 play F7 loop F8 pos F9 menu F12 quit";
         if (State.InFight && State.ShowHistory) DrawHistory(g);
@@ -1388,6 +1428,9 @@ class Overlay : Form {
                 case "--hit": State.HitAction = next(); i++; break;
                 case "--ukemi": State.Ukemi = true; break;
                 case "--ukemi-random": State.Ukemi = true; State.UkemiRandom = true; break;
+                case "--p1seq": { List<byte> q = new List<byte>(); foreach (string t in argv[++i].Split(',')) { string[] kv = t.Split('x'); for (int n = 0; n < int.Parse(kv[1]); n++) q.Add(Convert.ToByte(kv[0], 16)); } State.TestP1Seq = q.ToArray(); break; }
+                case "--dump": State.TestDump = true; break;
+                case "--poke": case "--poke-p": case "--set": { List<int[]> q = new List<int[]>(); bool pl = argv[i] == "--poke-p", st = argv[i] == "--set"; foreach (string t in argv[++i].Split(',')) { string[] kv = t.Split('='); q.Add(new int[] { Convert.ToInt32(kv[0], 16), Convert.ToInt32(kv[1], 16) }); } if (st) State.TestSet = q.ToArray(); else if (pl) State.TestPokeP = q.ToArray(); else State.TestPoke = q.ToArray(); break; }
                 case "--p1move": State.TestP1Motion = next(); i++; State.TestP1Button = next(); i++; break;
                 case "--exp-lead": if (i + 1 < argv.Length) { State.ExpLeads = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
                 case "--exp-gap": if (i + 1 < argv.Length) { State.ExpGaps = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
@@ -1405,6 +1448,7 @@ class Overlay : Form {
                 case "--stance": State.Stance = next(); i++; break;
                 case "--side": State.DummySide = next() == 1 ? 0 : 1; i++; break;   // --side 1 = the dummy is 1P, --side 2 = 2P
                 case "--stock": State.StockMax = true; break;
+                case "--counter": State.CounterHit = true; break;
                 case "--menu": State.OpenMenuAtStart = true; break;
                 case "--test": State.TestMode = next(); i++; if (State.TestMode == 3) { State.TestMode = 1; State.TestChain = true; } State.TestRuns = Math.Max(1, next()); i++; State.Test = true; break;
             }
