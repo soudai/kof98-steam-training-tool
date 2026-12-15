@@ -387,9 +387,45 @@ static class InputWorker {
     static bool IsKnockdown(uint r) {
         return r == GetUpRoutine || (r >= 0x100610 && r <= GetUpLast && !(r >= 0x100680 && r <= 0x100690)) || (r >= 0x1015C0 && r <= 0x1015DF);
     }
-    // Falling from a hit (not a throw sequence, which cannot be broken anyway). Once the fall breaker itself
-    // has started the tapping must stop: a reversal roll needs a fresh A+B press right after it.
-    static bool Falling { get { return busy && sawHit && down && lastRoutine < 0x101000 && lastRoutine != GetUpLast && lastRoutine != FallBreakRoutine; } }
+    // Being thrown: the dummy runs routines that belong to the thrower (Mai's C throw 0x10208C..0x102096, her D throw
+    // 0x10209C and then 0x101593..0x101596), the hit counter stays 0, and the byte at +0x73 is 1 from the grab until
+    // the dummy gets up or breaks the fall. Some throws can be broken with A+B at the landing and some cannot
+    // (measured: Mai's C throw can, her D throw cannot); the game decides, so A+B is tapped through all of them.
+    const int HitAnim = 0x73;
+    static bool thrownNow;
+    // The game looks for a fresh A+B press on the last three frames before the landing only (measured on Daimon's
+    // D throw: a one-frame press works on exactly three frames, holding the buttons down never does). Tapping every
+    // other frame hits that, but only while the game reads every byte we write; when it runs two frames back to back
+    // the second one reads the same byte again and the taps can all be missed. The routines of a throw always last
+    // the same number of frames, so their length is measured the first time (kept in learned.txt under ThrowKey) and
+    // from then on A+B is pressed for the last two frames of each routine, with the buttons up before that.
+    const uint ThrowKey = 0xFFFFFE;
+    static uint thrownRoutine, seenRoutine; static long thrownEntered;
+    static void TrackThrow(uint routine) {
+        uint r = thrownNow ? routine : 0;
+        if (r == thrownRoutine) return;
+        if (thrownRoutine != 0) {
+            ulong key = Key(p2Buf[Addr.CharId], ThrowKey, thrownRoutine); int frames = (int)(absFrame - thrownEntered), old;
+            if (frames > 0 && frames <= 600) {
+                bool had = learned.TryGetValue(key, out old);
+                int now = had && old != frames ? 0 : frames;   // 0 = it varies (a hold that can be shaken off): keep tapping
+                if (!had || old != now) { learned[key] = now; learnedDirty = true; }
+            }
+        }
+        thrownRoutine = r; thrownEntered = absFrame;
+    }
+    static bool UkemiPress() {
+        int frames;
+        if (thrownRoutine != 0 && learned.TryGetValue(Key(p2Buf[Addr.CharId], ThrowKey, thrownRoutine), out frames) && frames >= 4) {
+            long i = absFrame + 1 - thrownEntered;   // which frame of the routine reads the byte written now
+            return i == frames - 2 || i == frames - 1;
+        }
+        return (absFrame & 1) == 0;   // tap every other frame
+    }
+    static bool IsThrown(byte[] b, uint r) { return b[HitAnim] == 1 && r >= 0x101000 && r < 0x103900 && r != GetUpRoutine; }
+    // Falling from a hit or being thrown. Once the fall breaker itself has started the tapping must stop:
+    // a reversal roll needs a fresh A+B press right after it.
+    static bool Falling { get { return busy && sawHit && down && (lastRoutine < 0x101000 || thrownNow) && lastRoutine != GetUpLast && lastRoutine != FallBreakRoutine; } }
 
     static byte[] script;                       // scripted input, one byte per frame
     static long scriptStart;                    // frame on which script[0] is read by the game
@@ -475,8 +511,14 @@ static class InputWorker {
         // 2P is free again, but it is also 1 in a guard pose, at the start of a jump and during a fall breaker,
         // so on its own it does not mean "guarding". (The flag at +0x179 is not set for every character.)
         bool blockRoutine = routine >= 0x100684 && routine <= 0x10068C;
-        // a throw does not raise the hit counter, so being in a knockdown routine counts as "hit" too
-        bool hitNow = p2Buf[Addr.HitsTaken] > 0 || IsKnockdown(routine);
+        // a throw does not raise the hit counter, so being thrown or in a knockdown routine counts as "hit" too
+        // +0x73 is also 1 in a round intro (seen: Iori, 0x102A1C). Every throw seen starts with a frame of hit stop
+        // (0x1005A5) on the thrower and usually on the dummy too, so only that, or an episode already under way,
+        // can start one. (p1Buf still holds the other player's struct as it was on the previous frame.)
+        thrownNow = IsThrown(p2Buf, routine) && (thrownRoutine != 0 || busy || HitStop(seenRoutine) || HitStop(BitConverter.ToUInt32(p1Buf, 0)));
+        seenRoutine = routine; TrackThrow(routine);
+        // (after a throw the hit counter is still 0 during the fall breaker, so that routine counts as well)
+        bool hitNow = p2Buf[Addr.HitsTaken] > 0 || IsKnockdown(routine) || thrownNow || (busy && routine == FallBreakRoutine);
         bool guardNow = p2Buf[Addr.StunState] == 1 && (blockRoutine || (busy && sawBlock));
         if (!busy) {
             if (!hitNow && !guardNow) return;
@@ -501,14 +543,17 @@ static class InputWorker {
             if (routine != lastRoutine) {
                 uint prevRoutine = lastRoutine;
                 lastRoutine = routine; entered.Add(new long[] { routine, absFrame, prevRoutine });
-                if (!down && IsKnockdown(routine)) {
+                if (!down && (IsKnockdown(routine) || thrownNow)) {
                     down = true;   // it turned out to be a knockdown: drop anything planned for a standing hit
                     if (!ScriptRunning) script = null;
                     pendingPlay = -1; predicted = false;
                 }
                 int known; int action = EndAction();
                 // a later routine of the same episode (whose remaining time varies less) replaces an earlier prediction
-                if (action != 0 && !State.Recording && Known(p2Buf[Addr.CharId], prevRoutine, routine, out known)) {
+                // No prediction while being thrown: how long it takes from there depends on whether the fall gets
+                // broken, and a script started too early would take the place of the A+B taps. The fall breaker
+                // or the get-up routine that follows is predicted as usual.
+                if (action != 0 && !State.Recording && !thrownNow && Known(p2Buf[Addr.CharId], prevRoutine, routine, out known)) {
                     Schedule(action, absFrame + known, true, facing);
                     predicted = true;
                 }
@@ -735,7 +780,7 @@ static class InputWorker {
             if (!Mem.Alive) { Thread.Sleep(50); continue; }
             if (!State.InFight) {   // menus, intros, win poses: hand the pads back
                 State.Playing = false; State.Recording = false;
-                script = null; pendingPlay = -1; busy = false; first = true; SaveLearned(); MeterReset();
+                script = null; pendingPlay = -1; busy = false; first = true; thrownRoutine = 0; thrownNow = false; SaveLearned(); MeterReset();
                 InputSource.Restore(); Thread.Sleep(20); continue;
             }
             ushort frame = Mem.U16(Addr.FrameCounter);
@@ -819,7 +864,7 @@ static class InputWorker {
                     }
                     Mem.W8(Addr.OverrideByte, script[absFrame + 1 - scriptStart]);
                 } else if (ukemi) {
-                    Mem.W8(Addr.OverrideByte, (absFrame & 1) == 0 ? (byte)(0x30 | hold) : hold);   // tap A+B every other frame, never letting go of a charge
+                    Mem.W8(Addr.OverrideByte, UkemiPress() ? (byte)(0x30 | hold) : hold);   // never letting go of a charge
                 } else if (play) {
                     byte v = 0;
                     if (State.DelayLeft > 0) State.DelayLeft--;   // random start delay: stay neutral
