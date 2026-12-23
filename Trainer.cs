@@ -950,6 +950,7 @@ static class Moves {
         new Entry("623", "623", '\0', 0), new Entry("421", "421", '\0', 0), new Entry("236", "236", '\0', 0), new Entry("214", "214", '\0', 0),
         new Entry("41236", "41236", '\0', 0), new Entry("63214", "63214", '\0', 0), new Entry("632146", "632146", '\0', 0),
         new Entry("236236", "236236", '\0', 0), new Entry("214214", "214214", '\0', 0), new Entry("2363214", "2363214", '\0', 0), new Entry("2141236", "2141236", '\0', 0),
+        new Entry("6321463214", "6321463214", '\0', 0), new Entry("4123641236", "4123641236", '\0', 0),   // two half circles (Daimon, Clark)
         new Entry("[4]6 (charge back)", "6", '4', 0), new Entry("[2]8 (charge down)", "8", '2', 0),
         new Entry("ROLL FORWARD (A+B)", "", '\0', 0x30), new Entry("ROLL BACK (4+A+B)", "4", '\0', 0x30),
         new Entry("BIG JUMP FORWARD (9)", "9", '\0', 0, 1), new Entry("BIG JUMP BACK (7)", "7", '\0', 0, 1), new Entry("SMALL JUMP UP (8)", "8", '\0', 0, 2),
