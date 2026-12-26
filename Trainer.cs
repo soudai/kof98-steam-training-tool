@@ -493,6 +493,15 @@ static class InputWorker {
             if (lever || dash) facing = SideFacing(facing);
             int bi; byte[] seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi, gap, hold);
             long start = buttonFrame - bi;
+            // A long motion does not fit into the 20 frames of a fall breaker at three frames per direction (two half
+            // circles: 30), and it cannot start during the fall (see the fall breaker input). So when it does not fit it
+            // is entered at two frames per direction, without the first direction when that is being held already, and
+            // the button goes in as late as one frame before T: held down, it still comes out on T.
+            if (start <= absFrame && predictedT && gap == 0 && Moves.IsLongMotion(State.MoveMotion)) {
+                bool held = (Mem.U8(Addr.OverrideByte) & 0x0F) == Moves.FirstDir(State.MoveMotion, facing);
+                seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi, 0, Math.Max(hold, BufferLead + 5), true, held);
+                start = Math.Max(absFrame + 1, buttonFrame - bi);
+            }
             if (start <= absFrame) start = absFrame + 1;   // too late for the whole motion: start right away
             script = seq; scriptStart = start; pendingPlay = -1; plannedFrame = start + bi; plannedBuffered = buffered;
             scriptHop = Moves.IsSmallJump(State.MoveMotion); scriptLever = lever; scriptSided = lever || dash; scriptFacing = facing; scriptSideChecked = false;
@@ -653,9 +662,9 @@ static class InputWorker {
         if (State.TestDump && testPhase >= 3 && testCount < 200) testDump.Add("f=" + absFrame + " D " + BitConverter.ToString(p2Buf).Replace("-", "") + " P " + BitConverter.ToString(p1Buf).Replace("-", ""));
         long nowMs = testClock.ElapsedMilliseconds; long dt = nowMs - testLastMs; testLastMs = nowMs;
         if (testPhase >= 3 && testCount < 260)
-            testLog.Add(string.Format("dt={11} ch={15:x2} x1={12:x} x2={13:x} p1rt={14:x6} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10} hp={16} php={17}",
+            testLog.Add(string.Format("dt={11} ch={15:x2} x1={12:x} x2={13:x} p1rt={14:x6} f={0} p2rt={1:x6} hits={2} stun={3} st={4:x2} in={5:x2} y={6:x4} stocks={7} busy={8} script={9} info={10} hp={16} php={17} ov={18:x2}",
                 absFrame, r2, p2Buf[Addr.HitsTaken], p2Buf[Addr.StunState], p2Buf[Addr.Status], Mem.U8(DummyInput), BitConverter.ToUInt16(p2Buf, Addr.PosY),
-                p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt, x1, x2, r1, p2Buf[Addr.CharId], p2Buf[Addr.Health], p1Buf[Addr.Health]));
+                p2Buf[Addr.Stocks], busy ? 1 : 0, script != null ? (ScriptRunning ? "run" : "wait" + (scriptStart - absFrame - 1)) : "-", State.RevInfo, dt, x1, x2, r1, p2Buf[Addr.CharId], p2Buf[Addr.Health], p1Buf[Addr.Health], Mem.U8(Addr.OverrideByte)));
     }
     public static void FlushTestLog() {
         try { if (State.TestDump) File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.dump"), testDump.ToArray()); } catch { }
@@ -854,6 +863,14 @@ static class InputWorker {
                             State.SlotFacing[State.Slot].Add(facing);
                         } else State.Recording = false;
                     }
+                } else if (ukemi && ScriptRunning) {
+                    // The fall is not broken when the lever moves while A+B is pressed (measured: with a direction held
+                    // still it is, with the 6-3-2 of a motion running it never is). So a script that is due during the
+                    // fall waits: its current direction is held, A+B is tapped, and the script moves back a frame. Once
+                    // the fall breaker (or the get-up) starts, the move is planned again from there.
+                    byte dir = (byte)(script[absFrame + 1 - scriptStart] & 0x0F);
+                    scriptStart++; plannedFrame++;
+                    Mem.W8(Addr.OverrideByte, (byte)((UkemiPress() ? 0x30 : 0) | hold | dir));
                 } else if (ScriptRunning) {
                     // The direction of a lever / dash script is settled on its first frame (the opponent may have
                     // changed sides since it was planned) and then stays as it is: no flipping half-way through.
@@ -973,6 +990,8 @@ static class Moves {
     public const int DashLead = 3;
     public static int DashHold(int motion) { return Get(motion).Motion == "6" ? 20 : 6; }
     public static bool IsSmallJump(int motion) { return Get(motion).Jump == 2; }
+    public static bool IsLongMotion(int motion) { Entry e = Get(motion); return e.Jump == 0 && e.Fixed == 0 && e.Hold == (char)0 && e.Motion.Length >= 3; }
+    public static byte FirstDir(int motion, byte facing) { string m = Get(motion).Motion; return m.Length > 0 ? Dir(m[0], facing) : (byte)0; }
     // how many frames before the dummy is free the up direction is first read, and how long it is held from then on
     public static int JumpLead(int motion) { return Get(motion).Jump == 1 ? BigJumpLead : SmallJumpLead; }
     public static int JumpHold(int motion, bool predicted) { return Get(motion).Jump == 1 ? (predicted ? BigJumpLead : 0) + 10 : predicted ? SmallJumpLead + 8 : 8; }   // (the small jump is also cut short as soon as the jump starts)
@@ -1005,7 +1024,8 @@ static class Moves {
     // the third frame is slack in case one write reaches the game a frame late. The last direction is
     // held two frames on its own and then three frames together with the button.
     // buttonIndex = index of the first frame that carries the button.
-    public static byte[] Build(int motion, int button, byte facing, out int buttonIndex, int gap = 0, int hold = 3) {
+    // tight: two frames per direction, the least the game counts; skipFirst: the first direction is held already.
+    public static byte[] Build(int motion, int button, byte facing, out int buttonIndex, int gap = 0, int hold = 3, bool tight = false, bool skipFirst = false) {
         Entry en = Get(motion); string m = en.Motion;
         byte btn = en.Fixed != 0 ? en.Fixed : buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button];
         List<byte> seq = new List<byte>(); byte lastDir = 0;
@@ -1026,7 +1046,8 @@ static class Moves {
         }
         for (int i = 0; i < m.Length; i++) {
             lastDir = Dir(m[i], facing);
-            seq.Add(lastDir); seq.Add(lastDir); if (i < m.Length - 1) seq.Add(lastDir);
+            if (i == 0 && skipFirst && m.Length > 1) continue;
+            seq.Add(lastDir); seq.Add(lastDir); if (i < m.Length - 1 && !tight) seq.Add(lastDir);
         }
         for (int i = 0; i < gap; i++) seq.Add(0);   // (measurements only) let go of the stick before the button
         buttonIndex = seq.Count;
