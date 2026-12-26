@@ -483,15 +483,6 @@ static class InputWorker {
                 else if (dash) hold = Moves.DashHold(State.MoveMotion);
                 else { hold = State.CurLead + 4; gap = State.CurGap; }
             }
-            // With its back to the wall a character that can jump off walls (Mai) kicks off it at once when the
-            // forward direction is still held as it leaves the ground, and that jump is only as long as a normal one.
-            // So there the jump is not buffered: down, then up-forward from just after T for three frames (the
-            // direction is taken when the 4-frame crouch before the jump starts) and plain up from then on.
-            int fwd = -1;
-            if (jump && Moves.IsBigJump(State.MoveMotion) && State.CurLead < 0 && WallKickRisk(Moves.JumpDir(State.MoveMotion, facing))) {
-                fwd = 3; hold = 10;
-                if (predictedT) { lead = -WallJumpLate; buttonFrame = freeFrame + WallJumpLate + State.RevDelay; }
-            }
             plannedLead = lead;
             if (ScriptRunning) {
                 // keep a script whose button is already going out, or which aims at (nearly) the same frame
@@ -500,7 +491,7 @@ static class InputWorker {
             // Guard / crouch / dash directions go by where the opponent stands, not by the facing flag: after a
             // throw that leaves the dummy with its back turned (Kyo's D throw) the flag points the wrong way.
             if (lever || dash) facing = SideFacing(facing);
-            int bi; byte[] seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi, gap, hold, fwd);
+            int bi; byte[] seq = Moves.Build(State.MoveMotion, State.MoveButton, facing, out bi, gap, hold);
             long start = buttonFrame - bi;
             if (start <= absFrame) start = absFrame + 1;   // too late for the whole motion: start right away
             script = seq; scriptStart = start; pendingPlay = -1; plannedFrame = start + bi; plannedBuffered = buffered;
@@ -511,21 +502,8 @@ static class InputWorker {
             pendingPlay = Math.Max(startFrame, absFrame + 1); script = null; plannedFrame = pendingPlay; plannedBuffered = false;
         }
     }
-    // Jumping off a wall (Mai's triangle jump) shows as routine 0x103E31 for four frames. Which characters do it is
-    // learned by seeing it once (kept in learned.txt under WallKey); Mai is known from the start.
-    const uint WallKickRoutine = 0x103E31, WallKey = 0xFFFFFD;
-    const int WallJumpLate = 2, WallLeft = 0x20, WallRight = 0x2E0, WallNear = 0x30;   // (the fall breaker slides up to 0x27 after it is entered)
-    static bool WallKickRisk(byte dir) {
-        int ch = p2Buf[Addr.CharId], x = BitConverter.ToInt16(p2Buf, Addr.PosX + 2);
-        if (ch != 0x10 && !learned.ContainsKey(Key(ch, WallKey, WallKickRoutine))) return false;
-        return ((dir & 0x08) != 0 && x <= WallLeft + WallNear) || ((dir & 0x04) != 0 && x >= WallRight - WallNear);
-    }
     static void Track(byte facing) {
         uint routine = BitConverter.ToUInt32(p2Buf, 0);
-        if (routine == WallKickRoutine && seenRoutine != routine) {
-            ulong wk = Key(p2Buf[Addr.CharId], WallKey, WallKickRoutine);
-            if (!learned.ContainsKey(wk)) { learned[wk] = 1; learnedDirty = true; }
-        }
         // A small jump needs up released within a frame or two of the jump starting, wherever that falls
         // relative to the predicted frame: drop the script the moment a jump routine (0x103970..0x103995) shows.
         if (scriptHop && script != null && ScriptRunning && routine >= 0x103970 && routine <= 0x103995) { scriptEnd = absFrame + 1; script = null; }
@@ -995,8 +973,6 @@ static class Moves {
     public const int DashLead = 3;
     public static int DashHold(int motion) { return Get(motion).Motion == "6" ? 20 : 6; }
     public static bool IsSmallJump(int motion) { return Get(motion).Jump == 2; }
-    public static bool IsBigJump(int motion) { return Get(motion).Jump == 1; }
-    public static byte JumpDir(int motion, byte facing) { return Dir(Get(motion).Motion[0], facing); }
     // how many frames before the dummy is free the up direction is first read, and how long it is held from then on
     public static int JumpLead(int motion) { return Get(motion).Jump == 1 ? BigJumpLead : SmallJumpLead; }
     public static int JumpHold(int motion, bool predicted) { return Get(motion).Jump == 1 ? (predicted ? BigJumpLead : 0) + 10 : predicted ? SmallJumpLead + 8 : 8; }   // (the small jump is also cut short as soon as the jump starts)
@@ -1029,7 +1005,7 @@ static class Moves {
     // the third frame is slack in case one write reaches the game a frame late. The last direction is
     // held two frames on its own and then three frames together with the button.
     // buttonIndex = index of the first frame that carries the button.
-    public static byte[] Build(int motion, int button, byte facing, out int buttonIndex, int gap = 0, int hold = 3, int fwd = -1) {
+    public static byte[] Build(int motion, int button, byte facing, out int buttonIndex, int gap = 0, int hold = 3) {
         Entry en = Get(motion); string m = en.Motion;
         byte btn = en.Fixed != 0 ? en.Fixed : buttonBits[button < 0 || button >= buttonBits.Length ? 0 : button];
         List<byte> seq = new List<byte>(); byte lastDir = 0;
@@ -1041,13 +1017,11 @@ static class Moves {
             for (int i = 0; i < hold; i++) seq.Add(d);
             return seq.ToArray();
         }
-        // optional "down" first, then the up direction held for `hold` frames; no button
-        // (fwd >= 0: only the first `fwd` of those frames carry left / right, the rest are plain up)
-        if (en.Jump != 0) {
+        if (en.Jump != 0) {   // optional "down" first, then the up direction held for `hold` frames; no button
             int dn = State.JumpDown >= 0 ? State.JumpDown : en.Jump == 1 ? BigJumpDown : 0;
             for (int i = 0; i < dn; i++) seq.Add(0x02);
             buttonIndex = seq.Count;
-            for (int i = 0; i < hold; i++) seq.Add(fwd >= 0 && i >= fwd ? (byte)0x01 : Dir(m[0], facing));
+            for (int i = 0; i < hold; i++) seq.Add(Dir(m[0], facing));
             return seq.ToArray();
         }
         for (int i = 0; i < m.Length; i++) {
