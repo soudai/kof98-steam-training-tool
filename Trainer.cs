@@ -34,6 +34,7 @@ static class Addr {
     public const int TestByte = 0x1AADF18;    // unused padding: 1P input during the self test
     public const int JunkByte = 0x1AADF10;    // unused padding: sink for a store we want to discard
     public const int P1PrevReadInstr = 0xD2FB3; // 0F B6 0D disp32 : movzx ecx, [P1Prev]
+    public const int P1HeldStoreInstr = 0xD303E; // 44 88 0D disp32 : mov [P1Input], r9b
     public const int P1Prev = 0x19F0D4C;      // 1P pad byte of the previous frame
     public const int P2PadSource = 0x779934;  // scratch global holding 2P's freshly polled pad byte (the P2 routine loads it into PadTemp)
     public const int P1Capture = 0x19F3F2A;   // the P1 routine copies its "previous" byte here every frame
@@ -123,11 +124,15 @@ static class InputSource {
     //      The routine copies that "previous" byte to P1Capture. While recording we feed it the
     //      fresh pad byte instead (and feed zero as the new byte), so 1P does nothing and
     //      1P's real pad byte lands in P1Capture, which the P2 routine then reads.
-    public const int P1Read = 0, P2Read = 1, P2Load = 2, P1PrevRead = 3;
-    static readonly int[] instr = { Addr.P1ReadInstr, Addr.P2ReadInstr, Addr.P2LoadInstr, Addr.P1PrevReadInstr };
-    static readonly byte[][] opcode = { new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x88, 0x05 }, new byte[] { 0x0F, 0xB6, 0x0D } };
-    static readonly int[] original = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev };
-    static readonly int[] current = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev };
+    //   4: P1 routine stores 1P's held input          44 88 0D disp      mov [P1Input], r9b
+    //      The held input is "new AND previous", and while recording "previous" is the pad byte meant for 2P,
+    //      so 1P cannot be fed through the two reads. Instead this store is sent elsewhere and the tool
+    //      writes P1Input itself (the dummy stance for the character that is not being driven).
+    public const int P1Read = 0, P2Read = 1, P2Load = 2, P1PrevRead = 3, P1Held = 4;
+    static readonly int[] instr = { Addr.P1ReadInstr, Addr.P2ReadInstr, Addr.P2LoadInstr, Addr.P1PrevReadInstr, Addr.P1HeldStoreInstr };
+    static readonly byte[][] opcode = { new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x88, 0x05 }, new byte[] { 0x0F, 0xB6, 0x0D }, new byte[] { 0x44, 0x88, 0x0D } };
+    static readonly int[] original = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev, Addr.P1Input };
+    static readonly int[] current = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev, Addr.P1Input };
     public static bool Supported;
 
     static int ReadTarget(int site) {
@@ -171,7 +176,7 @@ static class State {
     public static volatile bool CounterHit;        // the first hit on the dummy always counts as a counter hit
     public static volatile int DummySide = 1;      // which player is the dummy: 0 = 1P, 1 = 2P (the other one is you)
     public static volatile int Stance;             // 0 none, 1 crouch, 2 stand guard, 3 crouch guard, 4 jump
-    public static volatile bool Recording;
+    public static volatile bool Recording, TestRec;
     public static volatile bool Playing;
     public static volatile bool Loop;
     public static volatile int PlayIndex;
@@ -807,6 +812,7 @@ static class InputWorker {
                 script = null; pendingPlay = -1; busy = false; first = true; thrownRoutine = 0; thrownNow = false; SaveLearned(); MeterReset();
                 InputSource.Restore(); Thread.Sleep(20); continue;
             }
+            if (State.TestRec) { State.TestRec = false; State.Recording = true; }
             ushort frame = Mem.U16(Addr.FrameCounter);
             bool newFrame = first || frame != lastFrame;
             byte facing = facingNow;
@@ -854,17 +860,18 @@ static class InputWorker {
             if (rec && dummy2P) {   // 1P pad moves 2P, 1P stands still
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(InputSource.P1PrevRead, Addr.PadTemp);   // "previous" := the fresh 1P pad byte -> copied to P1Capture
-                InputSource.Set(InputSource.P1Read, Addr.OverrideByte);  // "new" := the dummy stance (nothing pressed when it is OFF)
+                InputSource.Set(InputSource.P1Read, Addr.ZeroByte);      // "new" := nothing pressed
+                InputSource.Set(InputSource.P1Held, Addr.JunkByte);      // 1P's held input is written below (the dummy stance)
                 InputSource.Set(InputSource.P2Read, Addr.P1Capture);     // 2P consumes 1P's pad byte
             } else if (rec) {       // 2P pad moves 1P, 2P stands still
                 // 2P's pad byte is already waiting in P2PadSource when the P1 routine runs (the P2 routine,
                 // which runs right after it, picks it up from there), so 1P can simply read it from there.
-                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev);
+                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev); InputSource.Set(InputSource.P1Held, Addr.P1Input);
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(InputSource.P1Read, Addr.P2PadSource);
                 InputSource.Set(InputSource.P2Read, Addr.OverrideByte);
             } else if (play || stance != 0 || scripted || State.Test) {
-                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev);
+                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev); InputSource.Set(InputSource.P1Held, Addr.P1Input);
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(playerRead, State.Test ? Addr.TestByte : Addr.PadTemp);
                 InputSource.Set(dummyRead, Addr.OverrideByte);
@@ -881,7 +888,8 @@ static class InputWorker {
                     }
                     // the character that is not being driven takes the dummy stance (crouch, guard, jump ...), so
                     // the recording is made against the same opponent it will be played back against
-                    Mem.W8(Addr.OverrideByte, StanceByte(stance, Mem.U8(PlayerAddr + Addr.Facing), true));
+                    byte sb = StanceByte(stance, Mem.U8(PlayerAddr + Addr.Facing), true);
+                    if (dummy2P) Mem.W8(Addr.P1Input, sb); else Mem.W8(Addr.OverrideByte, sb);
                 } else if (ukemi && ScriptRunning) {
                     // The fall is not broken when the lever moves while A+B is pressed (measured: with a direction held
                     // still it is, with the 6-3-2 of a motion running it never is). So a script that is due during the
@@ -1641,7 +1649,7 @@ class Overlay : Form {
                 case "--ukemi-random": State.Ukemi = true; State.UkemiRandom = true; break;
                 case "--p1seq": { List<byte> q = new List<byte>(); foreach (string t in argv[++i].Split(',')) { string[] kv = t.Split('x'); for (int n = 0; n < int.Parse(kv[1]); n++) q.Add(Convert.ToByte(kv[0], 16)); } State.TestP1Seq = q.ToArray(); break; }
                 case "--dump": State.TestDump = true; break;
-                case "--rec": State.Recording = true; break;   // start recording at once (to check what the other character does meanwhile)
+                case "--rec": State.TestRec = true; break;   // start recording at once (to check what the other character does meanwhile)
                 case "--poke": case "--poke-p": case "--set": { List<int[]> q = new List<int[]>(); bool pl = argv[i] == "--poke-p", st = argv[i] == "--set"; foreach (string t in argv[++i].Split(',')) { string[] kv = t.Split('='); q.Add(new int[] { Convert.ToInt32(kv[0], 16), Convert.ToInt32(kv[1], 16) }); } if (st) State.TestSet = q.ToArray(); else if (pl) State.TestPokeP = q.ToArray(); else State.TestPoke = q.ToArray(); break; }
                 case "--p1move": State.TestP1Motion = next(); i++; State.TestP1Button = next(); i++; break;
                 case "--exp-lead": if (i + 1 < argv.Length) { State.ExpLeads = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
