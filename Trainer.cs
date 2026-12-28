@@ -34,6 +34,7 @@ static class Addr {
     public const int TestByte = 0x1AADF18;    // unused padding: 1P input during the self test
     public const int JunkByte = 0x1AADF10;    // unused padding: sink for a store we want to discard
     public const int P1PrevReadInstr = 0xD2FB3; // 0F B6 0D disp32 : movzx ecx, [P1Prev]
+    public const int P1HeldStoreInstr = 0xD303E; // 44 88 0D disp32 : mov [P1Input], r9b
     public const int P1Prev = 0x19F0D4C;      // 1P pad byte of the previous frame
     public const int P2PadSource = 0x779934;  // scratch global holding 2P's freshly polled pad byte (the P2 routine loads it into PadTemp)
     public const int P1Capture = 0x19F3F2A;   // the P1 routine copies its "previous" byte here every frame
@@ -123,11 +124,15 @@ static class InputSource {
     //      The routine copies that "previous" byte to P1Capture. While recording we feed it the
     //      fresh pad byte instead (and feed zero as the new byte), so 1P does nothing and
     //      1P's real pad byte lands in P1Capture, which the P2 routine then reads.
-    public const int P1Read = 0, P2Read = 1, P2Load = 2, P1PrevRead = 3;
-    static readonly int[] instr = { Addr.P1ReadInstr, Addr.P2ReadInstr, Addr.P2LoadInstr, Addr.P1PrevReadInstr };
-    static readonly byte[][] opcode = { new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x88, 0x05 }, new byte[] { 0x0F, 0xB6, 0x0D } };
-    static readonly int[] original = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev };
-    static readonly int[] current = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev };
+    //   4: P1 routine stores 1P's held input          44 88 0D disp      mov [P1Input], r9b
+    //      The held input is "new AND previous", and while recording "previous" is the pad byte meant for 2P,
+    //      so 1P cannot be fed through the two reads. Instead this store is sent elsewhere and the tool
+    //      writes P1Input itself (the dummy stance for the character that is not being driven).
+    public const int P1Read = 0, P2Read = 1, P2Load = 2, P1PrevRead = 3, P1Held = 4;
+    static readonly int[] instr = { Addr.P1ReadInstr, Addr.P2ReadInstr, Addr.P2LoadInstr, Addr.P1PrevReadInstr, Addr.P1HeldStoreInstr };
+    static readonly byte[][] opcode = { new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x44, 0x0F, 0xB6, 0x05 }, new byte[] { 0x88, 0x05 }, new byte[] { 0x0F, 0xB6, 0x0D }, new byte[] { 0x44, 0x88, 0x0D } };
+    static readonly int[] original = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev, Addr.P1Input };
+    static readonly int[] current = { Addr.PadTemp, Addr.PadTemp, Addr.PadTemp, Addr.P1Prev, Addr.P1Input };
     public static bool Supported;
 
     static int ReadTarget(int site) {
@@ -171,7 +176,7 @@ static class State {
     public static volatile bool CounterHit;        // the first hit on the dummy always counts as a counter hit
     public static volatile int DummySide = 1;      // which player is the dummy: 0 = 1P, 1 = 2P (the other one is you)
     public static volatile int Stance;             // 0 none, 1 crouch, 2 stand guard, 3 crouch guard, 4 jump
-    public static volatile bool Recording;
+    public static volatile bool Recording, TestRec;
     public static volatile bool Playing;
     public static volatile bool Loop;
     public static volatile int PlayIndex;
@@ -294,8 +299,9 @@ static class InputWorker {
     }
     static readonly byte[] p1Buf = new byte[0x200];
     static readonly byte[] poolBuf = new byte[Addr.ObjCount * Addr.ObjSize];
-    static bool OpponentThreat() {
-        if (Mem.Read(PlayerAddr, p1Buf, 0x200) && Threatens(p1Buf, 0)) return true;
+    // swapped: while recording the roles are the other way round, the threat is the (pad driven) dummy
+    static bool OpponentThreat(bool swapped = false) {
+        if (swapped ? Threatens(p2Buf, 0) : Mem.Read(PlayerAddr, p1Buf, 0x200) && Threatens(p1Buf, 0)) return true;
         if (!Mem.Read(Addr.ObjPool, poolBuf, poolBuf.Length)) return false;
         for (int i = 0; i < Addr.ObjCount; i++) {
             int o = i * Addr.ObjSize;
@@ -780,8 +786,22 @@ static class InputWorker {
         }
         if (changed) { Publish(); if (State.Test) testLog.Add("METER f=" + absFrame + " " + State.FrameInfo + " last=" + State.LastDmg + " combo=" + State.ComboDmg); }
     }
-    static int lastPressed, guardPick;
+    static int lastPressed, guardPick; static bool wasRec;
    // random guard: the opponent's buttons last frame, and the current pick
+    // The input of the dummy stance for this frame. swapped: for the other character, against the dummy (recording).
+    static byte StanceByte(int stance, byte facing, bool swapped) {
+        int eff = stance;
+        if (stance == 2 || stance == 3 || stance == 5) {
+            int pressed = Mem.U8(swapped ? DummyInput : PlayerInput) & 0xF0; bool newPress = pressed != 0 && lastPressed == 0; lastPressed = pressed;
+            bool threat = pressed != 0 || OpponentThreat(swapped);
+            // random guard: standing, crouching or (one time in five) not at all, decided anew for every attack (each new button press)
+            if (stance == 5 && threat && (newPress || guardFrames == 0)) guardPick = State.Roll(5);   // 0-1 stand, 2-3 crouch, 4 no guard (1 in 5)
+            if (threat) guardFrames = 60;
+            else if (guardFrames > 0) guardFrames--;
+            if (stance == 5) eff = guardFrames == 0 || guardPick < 2 ? 2 : guardPick < 4 ? 3 : 0;
+        } else guardFrames = 0;
+        return StanceInput(eff, facing, guardFrames > 0);
+    }
     static bool ukemiNow;   // random fall breaker: whether to break the fall in the episode in progress
     static void Loop() {
         ushort lastFrame = 0; bool first = true; int side = State.DummySide;
@@ -792,6 +812,7 @@ static class InputWorker {
                 script = null; pendingPlay = -1; busy = false; first = true; thrownRoutine = 0; thrownNow = false; SaveLearned(); MeterReset();
                 InputSource.Restore(); Thread.Sleep(20); continue;
             }
+            if (State.TestRec) { State.TestRec = false; State.Recording = true; }
             ushort frame = Mem.U16(Addr.FrameCounter);
             bool newFrame = first || frame != lastFrame;
             byte facing = facingNow;
@@ -817,6 +838,7 @@ static class InputWorker {
                 Mem.W8(Addr.OverrideByte, 0); InputSource.Restore();
             }
             bool rec = State.Recording, play = State.Playing; int stance = State.Stance;
+            if (rec != wasRec) { wasRec = rec; guardFrames = 0; Mem.W8(Addr.OverrideByte, 0); }   // the override byte changes hands: start clean
             // Charge moves. Holding "back" all the time would make 2P guard everything, so:
             //   [2]8  holds plain "down" all the time (a crouching 2P can still be hit, and the charge is always ready)
             //   [4]6  holds "back" while 2P cannot act, and all the time only when the dummy is set to crouch guard
@@ -839,16 +861,17 @@ static class InputWorker {
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(InputSource.P1PrevRead, Addr.PadTemp);   // "previous" := the fresh 1P pad byte -> copied to P1Capture
                 InputSource.Set(InputSource.P1Read, Addr.ZeroByte);      // "new" := nothing pressed
+                InputSource.Set(InputSource.P1Held, Addr.JunkByte);      // 1P's held input is written below (the dummy stance)
                 InputSource.Set(InputSource.P2Read, Addr.P1Capture);     // 2P consumes 1P's pad byte
             } else if (rec) {       // 2P pad moves 1P, 2P stands still
                 // 2P's pad byte is already waiting in P2PadSource when the P1 routine runs (the P2 routine,
                 // which runs right after it, picks it up from there), so 1P can simply read it from there.
-                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev);
+                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev); InputSource.Set(InputSource.P1Held, Addr.P1Input);
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(InputSource.P1Read, Addr.P2PadSource);
-                InputSource.Set(InputSource.P2Read, Addr.ZeroByte);
+                InputSource.Set(InputSource.P2Read, Addr.OverrideByte);
             } else if (play || stance != 0 || scripted || State.Test) {
-                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev);
+                InputSource.Set(InputSource.P1PrevRead, Addr.P1Prev); InputSource.Set(InputSource.P1Held, Addr.P1Input);
                 InputSource.Set(InputSource.P2Load, Addr.PadTemp);
                 InputSource.Set(playerRead, State.Test ? Addr.TestByte : Addr.PadTemp);
                 InputSource.Set(dummyRead, Addr.OverrideByte);
@@ -863,6 +886,10 @@ static class InputWorker {
                             State.SlotFacing[State.Slot].Add(facing);
                         } else State.Recording = false;
                     }
+                    // the character that is not being driven takes the dummy stance (crouch, guard, jump ...), so
+                    // the recording is made against the same opponent it will be played back against
+                    byte sb = StanceByte(stance, Mem.U8(PlayerAddr + Addr.Facing), true);
+                    if (dummy2P) Mem.W8(Addr.P1Input, sb); else Mem.W8(Addr.OverrideByte, sb);
                 } else if (ukemi && ScriptRunning) {
                     // The fall is not broken when the lever moves while A+B is pressed (measured: with a direction held
                     // still it is, with the 6-3-2 of a motion running it never is). So a script that is due during the
@@ -903,17 +930,7 @@ static class InputWorker {
                     // Guard: react to 1P pressing a button (so "back" is already held when the attack
                     // starts) as well as to visible attack/guard boxes, and keep holding for about a second
                     // afterwards. Holding steadily avoids back-neutral-back, which the game reads as a backstep.
-                    int eff = stance;
-                    if (stance == 2 || stance == 3 || stance == 5) {
-                        int pressed = Mem.U8(PlayerInput) & 0xF0; bool newPress = pressed != 0 && lastPressed == 0; lastPressed = pressed;
-                        bool threat = pressed != 0 || OpponentThreat();
-                        // random guard: standing, crouching or (one time in five) not at all, decided anew for every attack (each new button press)
-                        if (stance == 5 && threat && (newPress || guardFrames == 0)) guardPick = State.Roll(5);   // 0-1 stand, 2-3 crouch, 4 no guard (1 in 5)
-                        if (threat) guardFrames = 60;
-                        else if (guardFrames > 0) guardFrames--;
-                        if (stance == 5) eff = guardFrames == 0 || guardPick < 2 ? 2 : guardPick < 4 ? 3 : 0;
-                    } else guardFrames = 0;
-                    Mem.W8(Addr.OverrideByte, (byte)(StanceInput(eff, facing, guardFrames > 0) | hold));
+                    Mem.W8(Addr.OverrideByte, (byte)(StanceByte(stance, facing, false) | hold));
                 } else Mem.W8(Addr.OverrideByte, hold);   // nothing else to feed: neutral, or the charge direction (never leave a scripted input behind)
             }
             // tight polling while frame accuracy matters, otherwise sleep
@@ -1633,6 +1650,7 @@ class Overlay : Form {
                 case "--ukemi-random": State.Ukemi = true; State.UkemiRandom = true; break;
                 case "--p1seq": { List<byte> q = new List<byte>(); foreach (string t in argv[++i].Split(',')) { string[] kv = t.Split('x'); for (int n = 0; n < int.Parse(kv[1]); n++) q.Add(Convert.ToByte(kv[0], 16)); } State.TestP1Seq = q.ToArray(); break; }
                 case "--dump": State.TestDump = true; break;
+                case "--rec": State.TestRec = true; break;   // start recording at once (to check what the other character does meanwhile)
                 case "--poke": case "--poke-p": case "--set": { List<int[]> q = new List<int[]>(); bool pl = argv[i] == "--poke-p", st = argv[i] == "--set"; foreach (string t in argv[++i].Split(',')) { string[] kv = t.Split('='); q.Add(new int[] { Convert.ToInt32(kv[0], 16), Convert.ToInt32(kv[1], 16) }); } if (st) State.TestSet = q.ToArray(); else if (pl) State.TestPokeP = q.ToArray(); else State.TestPoke = q.ToArray(); break; }
                 case "--p1move": State.TestP1Motion = next(); i++; State.TestP1Button = next(); i++; break;
                 case "--exp-lead": if (i + 1 < argv.Length) { State.ExpLeads = Array.ConvertAll(argv[++i].Split(','), int.Parse); } break;
